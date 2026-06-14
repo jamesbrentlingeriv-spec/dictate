@@ -1,0 +1,898 @@
+import React, { useState, useEffect, useRef } from 'react';
+import { 
+  Mic, MicOff, Settings, Sun, Moon, X, Sparkles, Cpu, 
+  Keyboard, GripVertical, Check, AlertCircle, ExternalLink, 
+  Volume2, RefreshCw
+} from 'lucide-react';
+
+export default function App() {
+  // --- LocalStorage Settings Initializers ---
+  const [apiKey, setApiKey] = useState(() => localStorage.getItem('vox_apiKey') || localStorage.getItem('echo_apiKey') || '');
+  const [model, setModel] = useState(() => localStorage.getItem('vox_model') || localStorage.getItem('echo_model') || 'meta-llama/llama-3-8b-instruct:free');
+  const [speechEngine, setSpeechEngine] = useState(() => localStorage.getItem('vox_speechEngine') || localStorage.getItem('echo_speechEngine') || 'web-speech');
+  const [language, setLanguage] = useState(() => localStorage.getItem('vox_language') || localStorage.getItem('echo_language') || 'en-US');
+  const [isLlmCleanupEnabled, setIsLlmCleanupEnabled] = useState(() => {
+    const val = localStorage.getItem('vox_isLlmCleanupEnabled') || localStorage.getItem('echo_isLlmCleanupEnabled');
+    return val === null ? true : val === 'true';
+  });
+  const [cleanupPrompt, setCleanupPrompt] = useState(() => {
+    return localStorage.getItem('vox_cleanupPrompt') || localStorage.getItem('echo_cleanupPrompt') || 
+      "You are an AI assistant helping with voice dictation typing. Clean up the following transcribed speech. Remove stuttering, filler words (like 'um', 'uh', 'you know', 'like'), correct any obvious grammar/spelling errors, and make it run smoothly while strictly preserving the speaker's original meaning, intent, and tone. Do not add any introductory or concluding comments, only output the cleaned-up transcript itself.";
+  });
+  const [hotkey, setHotkey] = useState(() => localStorage.getItem('vox_hotkey') || localStorage.getItem('echo_hotkey') || 'Ctrl+Alt+D');
+  const [theme, setTheme] = useState(() => localStorage.getItem('vox_theme') || localStorage.getItem('echo_theme') || 'dark');
+  
+  // --- View Mode State ('settings' | 'widget') ---
+  const [view, setView] = useState('settings');
+
+  // --- Runtime / Dictation States ---
+  const [isRecording, setIsRecording] = useState(false);
+  const [status, setStatus] = useState('idle'); // 'idle' | 'listening' | 'transcribing' | 'refining' | 'typing' | 'done' | 'error'
+  const [statusText, setStatusText] = useState('Ready');
+  const [interimTranscript, setInterimTranscript] = useState('');
+  const [showToast, setShowToast] = useState(false);
+  const [toastMessage, setToastMessage] = useState('');
+  const [showApiKey, setShowApiKey] = useState(false);
+
+  // --- Refs for Recording & Stream ---
+  const recognitionRef = useRef(null);
+  const mediaRecorderRef = useRef(null);
+  const audioChunksRef = useRef([]);
+  const toggleRecordingRef = useRef(null);
+
+  const isElectron = !!window.electron;
+
+  // --- Synchronize LocalStorage ---
+  useEffect(() => { localStorage.setItem('vox_apiKey', apiKey); }, [apiKey]);
+  useEffect(() => { localStorage.setItem('vox_model', model); }, [model]);
+  useEffect(() => { localStorage.setItem('vox_speechEngine', speechEngine); }, [speechEngine]);
+  useEffect(() => { localStorage.setItem('vox_language', language); }, [language]);
+  useEffect(() => { localStorage.setItem('vox_isLlmCleanupEnabled', isLlmCleanupEnabled.toString()); }, [isLlmCleanupEnabled]);
+  useEffect(() => { localStorage.setItem('vox_cleanupPrompt', cleanupPrompt); }, [cleanupPrompt]);
+  useEffect(() => { localStorage.setItem('vox_hotkey', hotkey); }, [hotkey]);
+  useEffect(() => { localStorage.setItem('vox_theme', theme); }, [theme]);
+
+  // --- Apply Theme ---
+  useEffect(() => {
+    document.documentElement.setAttribute('data-theme', theme);
+  }, [theme]);
+
+  // --- Window Configuration Sync (Transparent background in widget mode) ---
+  useEffect(() => {
+    if (view === 'widget') {
+      document.body.style.backgroundColor = 'transparent';
+      document.body.style.backgroundImage = 'none';
+      if (isElectron) {
+        window.electron.resizeWindow(320, 52);
+        window.electron.setAlwaysOnTop(true);
+      }
+    } else {
+      document.body.style.backgroundColor = '';
+      document.body.style.backgroundImage = '';
+      if (isElectron) {
+        window.electron.resizeWindow(800, 600);
+        window.electron.setAlwaysOnTop(false);
+      }
+    }
+  }, [view]);
+
+  // --- Wake Word Listener Coordination (Electron & PWA) ---
+  useEffect(() => {
+    let browserWakeWordRec = null;
+
+    if (view === 'widget' && !isRecording) {
+      if (isElectron) {
+        window.electron.startWakeWord();
+      } else {
+        // Browser PWA mode fallback
+        if ('webkitSpeechRecognition' in window || 'SpeechRecognition' in window) {
+          const SpeechRecognition = window.SpeechRecognition || window.webkitSpeechRecognition;
+          const wakeRec = new SpeechRecognition();
+          wakeRec.continuous = true;
+          wakeRec.interimResults = false;
+          wakeRec.lang = language;
+          
+          wakeRec.onresult = (event) => {
+            for (let i = event.resultIndex; i < event.results.length; ++i) {
+              const text = event.results[i][0].transcript.toLowerCase();
+              if (text.includes('vox scribe') || text.includes('box scribe') || text.includes('voxscribe')) {
+                wakeRec.stop();
+                if (toggleRecordingRef.current) {
+                  toggleRecordingRef.current();
+                }
+              }
+            }
+          };
+          
+          try {
+            wakeRec.start();
+            browserWakeWordRec = wakeRec;
+          } catch(e) {
+            console.error('Failed to start browser wake-word recognition:', e);
+          }
+        }
+      }
+    } else {
+      if (isElectron) {
+        window.electron.stopWakeWord();
+      }
+    }
+    
+    return () => {
+      if (isElectron) {
+        window.electron.stopWakeWord();
+      }
+      if (browserWakeWordRec) {
+        try { browserWakeWordRec.stop(); } catch(e) {}
+      }
+    };
+  }, [view, isRecording, language]);
+
+  // --- Initialize Web Speech API Engine ---
+  useEffect(() => {
+    if (!('webkitSpeechRecognition' in window) && !('SpeechRecognition' in window)) {
+      console.warn('Web Speech API is not supported in this browser.');
+      return;
+    }
+
+    const SpeechRecognition = window.SpeechRecognition || window.webkitSpeechRecognition;
+    const rec = new SpeechRecognition();
+    rec.continuous = true;
+    rec.interimResults = true;
+    rec.lang = language;
+
+    rec.onstart = () => {
+      setIsRecording(true);
+      setStatus('listening');
+      setStatusText('Listening...');
+    };
+
+    rec.onerror = (e) => {
+      console.error('Speech recognition error:', e.error);
+      if (e.error !== 'no-speech') {
+        setStatus('error');
+        setStatusText(`Error: ${e.error}`);
+        setIsRecording(false);
+      }
+    };
+
+    rec.onend = () => {
+      setIsRecording(false);
+    };
+
+    rec.onresult = (event) => {
+      let interim = '';
+      let final = '';
+      
+      for (let i = event.resultIndex; i < event.results.length; ++i) {
+        if (event.results[i].isFinal) {
+          final += event.results[i][0].transcript;
+        } else {
+          interim += event.results[i][0].transcript;
+        }
+      }
+      
+      if (interim) {
+        setInterimTranscript(interim);
+        setStatusText(interim);
+      }
+      
+      if (final) {
+        processCompletedSpeech(final);
+      }
+    };
+
+    recognitionRef.current = rec;
+  }, [language]);
+
+  // Update language on Web Speech instance dynamically
+  useEffect(() => {
+    if (recognitionRef.current) {
+      recognitionRef.current.lang = language;
+    }
+  }, [language]);
+
+  // --- Trigger Toast Notification ---
+  const triggerToast = (msg) => {
+    setToastMessage(msg);
+    setShowToast(true);
+    setTimeout(() => {
+      setShowToast(false);
+    }, 3500);
+  };
+
+  // --- Refine Transcribed Speech via OpenRouter ---
+  const refineSpeech = async (rawText) => {
+    if (!rawText || !rawText.trim()) return '';
+    
+    if (!apiKey) {
+      triggerToast('API Key missing. Typing raw transcription.');
+      return rawText;
+    }
+
+    setStatus('refining');
+    setStatusText('Refining speech...');
+
+    try {
+      if (isElectron) {
+        const result = await window.electron.proxyChatCompletion({
+          apiKey,
+          model,
+          messages: [
+            { role: 'system', content: cleanupPrompt },
+            { role: 'user', content: rawText }
+          ]
+        });
+        
+        if (result.success) {
+          const data = result.data;
+          if (data.choices && data.choices[0] && data.choices[0].message) {
+            return data.choices[0].message.content.trim();
+          } else if (data.error) {
+            throw new Error(data.error.message || 'Unknown OpenRouter Error');
+          }
+        } else {
+          throw new Error(result.error || 'Proxy completions failed');
+        }
+        return rawText;
+      }
+
+      // Browser PWA mode fallback
+      const response = await fetch('https://openrouter.ai/api/v1/chat/completions', {
+        method: 'POST',
+        headers: {
+          'Authorization': `Bearer ${apiKey}`,
+          'Content-Type': 'application/json',
+          'HTTP-Referer': window.location.origin,
+          'X-Title': 'VoxScribe'
+        },
+        body: JSON.stringify({
+          model: model,
+          messages: [
+            { role: 'system', content: cleanupPrompt },
+            { role: 'user', content: rawText }
+          ]
+        })
+      });
+
+      if (!response.ok) {
+        throw new Error(`OpenRouter Error: ${response.statusText}`);
+      }
+
+      const data = await response.json();
+      if (data.choices && data.choices[0] && data.choices[0].message) {
+        return data.choices[0].message.content.trim();
+      } else if (data.error) {
+        throw new Error(data.error.message || 'Unknown OpenRouter Error');
+      }
+      return rawText;
+    } catch (err) {
+      console.error('Refinement failed:', err);
+      triggerToast(`AI Refinement failed: ${err.message}. Using raw text.`);
+      return rawText;
+    }
+  };
+
+  // --- Complete Dictation Handlers (Typing/Clipboard) ---
+  const processCompletedSpeech = async (text) => {
+    let finalOutput = text;
+    
+    if (isLlmCleanupEnabled) {
+      finalOutput = await refineSpeech(text);
+    }
+
+    if (!finalOutput || !finalOutput.trim()) {
+      setStatus('idle');
+      setStatusText('Ready');
+      return;
+    }
+
+    setStatus('typing');
+    setStatusText('Typing...');
+
+    if (isElectron) {
+      try {
+        const result = await window.electron.typeText(finalOutput);
+        if (result && result.success) {
+          setStatus('done');
+          setStatusText('Typed!');
+          setTimeout(() => {
+            setStatus('idle');
+            setStatusText('Ready');
+          }, 1500);
+        } else {
+          throw new Error(result?.reason || 'Keystroke simulation failed');
+        }
+      } catch (err) {
+        console.error(err);
+        // Fallback to clipboard in Electron if typing fails
+        navigator.clipboard.writeText(finalOutput);
+        triggerToast('Failed to type automatically. Copied to Clipboard!');
+        setStatus('idle');
+        setStatusText('Ready');
+      }
+    } else {
+      // Browser fallback (PWA mode)
+      try {
+        await navigator.clipboard.writeText(finalOutput);
+        triggerToast('Transcribed & Copied! Paste (Ctrl+V) into your target text box.');
+        setStatus('done');
+        setStatusText('Copied!');
+        setTimeout(() => {
+          setStatus('idle');
+          setStatusText('Ready');
+        }, 1500);
+      } catch (err) {
+        console.error('Clipboard copy failed:', err);
+        setStatus('error');
+        setStatusText('Clipboard Error');
+      }
+    }
+  };
+
+  // --- Helper: Convert Audio Blob to Base64 ---
+  const blobToBase64 = (blob) => {
+    return new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onloadend = () => resolve(reader.result);
+      reader.onerror = reject;
+      reader.readAsDataURL(blob);
+    });
+  };
+
+  // --- OpenRouter Whisper Transcribe ---
+  const transcribeAudioBlob = async (blob) => {
+    if (!apiKey) {
+      setStatus('error');
+      setStatusText('API Key required for Whisper');
+      triggerToast('OpenRouter API Key is required for OpenRouter Whisper engine.');
+      return;
+    }
+
+    setStatus('transcribing');
+    setStatusText('Transcribing audio...');
+
+    try {
+      const base64Audio = await blobToBase64(blob);
+      const rawBase64 = base64Audio.split(',')[1] || base64Audio;
+      
+      if (isElectron) {
+        const result = await window.electron.proxyAudioTranscription({
+          apiKey,
+          base64Audio: rawBase64,
+          format: 'webm'
+        });
+        
+        if (result.success) {
+          const data = result.data;
+          if (data.text) {
+            processCompletedSpeech(data.text);
+          } else {
+            throw new Error('No transcription returned');
+          }
+        } else {
+          throw new Error(result.error || 'Proxy transcription failed');
+        }
+        return;
+      }
+
+      // Browser PWA mode fallback
+      const response = await fetch('https://openrouter.ai/api/v1/audio/transcriptions', {
+        method: 'POST',
+        headers: {
+          'Authorization': `Bearer ${apiKey}`,
+          'Content-Type': 'application/json'
+        },
+        body: JSON.stringify({
+          model: 'openai/whisper-1',
+          input_audio: {
+            data: rawBase64,
+            format: 'webm'
+          }
+        })
+      });
+
+      if (!response.ok) {
+        throw new Error(`OpenRouter Whisper error: ${response.statusText}`);
+      }
+
+      const data = await response.json();
+      if (data.text) {
+        processCompletedSpeech(data.text);
+      } else {
+        throw new Error('No transcription returned');
+      }
+    } catch (err) {
+      console.error('Whisper transcription failed:', err);
+      setStatus('error');
+      setStatusText('Transcription failed');
+      triggerToast(`Whisper transcription failed: ${err.message}`);
+    }
+  };
+
+  // --- Start Recording Handler ---
+  const startRecording = async () => {
+    setInterimTranscript('');
+    
+    if (speechEngine === 'web-speech') {
+      if (isElectron) {
+        triggerToast('Web Speech API is not supported on Desktop. Please select OpenRouter Whisper in Settings.');
+        setStatus('error');
+        setStatusText('Use Whisper on Desktop');
+        return;
+      }
+      if (!recognitionRef.current) {
+        triggerToast('Speech Recognition not supported in this browser.');
+        return;
+      }
+      try {
+        recognitionRef.current.start();
+      } catch (err) {
+        console.error('Recognition start error:', err);
+      }
+    } else {
+      // OpenRouter Whisper recording flow
+      try {
+        const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+        const recorder = new MediaRecorder(stream, { mimeType: 'audio/webm' });
+        
+        audioChunksRef.current = [];
+        
+        recorder.ondataavailable = (event) => {
+          if (event.data.size > 0) {
+            audioChunksRef.current.push(event.data);
+          }
+        };
+
+        recorder.onstop = () => {
+          const audioBlob = new Blob(audioChunksRef.current, { type: 'audio/webm' });
+          // Stop all audio track streams to release hardware mic
+          stream.getTracks().forEach(track => track.stop());
+          transcribeAudioBlob(audioBlob);
+        };
+
+        mediaRecorderRef.current = recorder;
+        recorder.start();
+        setIsRecording(true);
+        setStatus('listening');
+        setStatusText('Listening...');
+      } catch (err) {
+        console.error('Microphone access denied:', err);
+        setStatus('error');
+        setStatusText('Mic access denied');
+        triggerToast('Failed to access microphone. Please check permissions.');
+      }
+    }
+  };
+
+  // --- Stop Recording Handler ---
+  const stopRecording = () => {
+    if (speechEngine === 'web-speech') {
+      if (recognitionRef.current) {
+        recognitionRef.current.stop();
+        setIsRecording(false);
+      }
+    } else {
+      if (mediaRecorderRef.current && mediaRecorderRef.current.state !== 'inactive') {
+        mediaRecorderRef.current.stop();
+        setIsRecording(false);
+      }
+    }
+  };
+
+  // --- Toggle Recording Wrapper ---
+  const toggleRecording = () => {
+    if (isRecording) {
+      stopRecording();
+    } else {
+      startRecording();
+    }
+  };
+
+  // Keep toggleRecordingRef fresh for Electron hotkey closure
+  useEffect(() => {
+    toggleRecordingRef.current = toggleRecording;
+  }, [isRecording, speechEngine, apiKey, model, cleanupPrompt, isLlmCleanupEnabled]);
+
+  // --- Listen to Electron Hotkeys ---
+  useEffect(() => {
+    if (isElectron) {
+      window.electron.onHotkeyTriggered(() => {
+        if (toggleRecordingRef.current) {
+          toggleRecordingRef.current();
+        }
+      });
+    }
+  }, []);
+
+  // --- Update Shortcut on Electron Host ---
+  const handleHotkeyChange = (e) => {
+    const newShortcut = e.target.value;
+    setHotkey(newShortcut);
+    if (isElectron) {
+      window.electron.updateHotkey(newShortcut)
+        .then((activeShortcut) => {
+          console.log('Shortcut updated successfully in Electron:', activeShortcut);
+        })
+        .catch(err => console.error('Shortcut update failed:', err));
+    }
+  };
+
+  return (
+    <div className="app-container">
+      {view === 'settings' ? (
+        // ==========================================
+        //         SETTINGS DASHBOARD VIEW
+        // ==========================================
+        <main className="dashboard-layout">
+          <header className="app-header electron-no-drag">
+            <div>
+              <h1 className="display-title">Vox Scribe</h1>
+              <p style={{ color: 'var(--text-secondary)', fontSize: '0.875rem' }}>
+                AI-Driven System-wide Dictation and Voice Cleanup
+              </p>
+            </div>
+            
+            <div style={{ display: 'flex', alignItems: 'center', gap: '0.75rem' }}>
+              {isElectron ? (
+                <span className="status-badge" id="env-badge-desktop">
+                  <span className="pulse-dot"></span> Desktop Active
+                </span>
+              ) : (
+                <span className="status-badge inactive" id="env-badge-web">
+                  <span className="pulse-dot"></span> Web PWA Mode
+                </span>
+              )}
+
+              <button 
+                id="btn-theme-toggle"
+                onClick={() => setTheme(theme === 'dark' ? 'light' : 'dark')}
+                className="btn btn-secondary btn-icon"
+                title="Toggle Theme"
+              >
+                {theme === 'dark' ? <Sun size={18} /> : <Moon size={18} />}
+              </button>
+
+              <button 
+                id="btn-launch-widget"
+                onClick={() => setView('widget')}
+                className="btn btn-primary"
+                title="Switch to floating dictation widget"
+              >
+                <Keyboard size={16} /> Widget Mode
+              </button>
+            </div>
+          </header>
+
+          <section className="settings-grid electron-no-drag">
+            {/* Engine Settings Card */}
+            <article className="glass-panel settings-card">
+              <h2 className="section-title">
+                <Cpu size={18} style={{ color: 'var(--accent-start)' }} /> Engine & Voice
+              </h2>
+
+              <div className="input-group">
+                <span className="input-label">Speech-To-Text Engine</span>
+                <select 
+                  id="select-engine"
+                  value={speechEngine} 
+                  onChange={(e) => setSpeechEngine(e.target.value)} 
+                  className="select-input"
+                >
+                  <option value="web-speech">Web Speech API (Free & Realtime)</option>
+                  <option value="openrouter-whisper">OpenRouter Whisper API (High Accuracy)</option>
+                </select>
+                {isElectron && speechEngine === 'web-speech' && (
+                  <div style={{
+                    marginTop: '0.5rem',
+                    padding: '0.5rem 0.75rem',
+                    borderRadius: '0.375rem',
+                    background: 'rgba(239, 68, 68, 0.1)',
+                    border: '1px solid rgba(239, 68, 68, 0.2)',
+                    fontSize: '0.75rem',
+                    color: 'var(--danger)',
+                    lineHeight: '1.25'
+                  }}>
+                    <strong>Desktop Limitation:</strong> Web Speech API is not supported in desktop mode due to Google API key limitations in Electron. Please select <strong>OpenRouter Whisper API</strong>.
+                  </div>
+                )}
+              </div>
+
+              <div className="input-group">
+                <span className="input-label">Speech Recognition Language</span>
+                <select 
+                  id="select-language"
+                  value={language} 
+                  onChange={(e) => setLanguage(e.target.value)} 
+                  className="select-input"
+                >
+                  <option value="en-US">English (United States)</option>
+                  <option value="en-GB">English (United Kingdom)</option>
+                  <option value="es-ES">Spanish (Spain)</option>
+                  <option value="fr-FR">French (France)</option>
+                  <option value="de-DE">German (Germany)</option>
+                  <option value="zh-CN">Chinese (Simplified)</option>
+                  <option value="ja-JP">Japanese (Japan)</option>
+                </select>
+              </div>
+
+              <div className="toggle-container">
+                <div>
+                  <span className="toggle-label">Enable AI Clarification</span>
+                  <p className="toggle-description">Refine raw voice transcription using OpenRouter LLMs</p>
+                </div>
+                <label className="switch">
+                  <input 
+                    id="checkbox-cleanup"
+                    type="checkbox" 
+                    checked={isLlmCleanupEnabled}
+                    onChange={(e) => setIsLlmCleanupEnabled(e.target.checked)}
+                  />
+                  <span className="slider"></span>
+                </label>
+              </div>
+
+              {isLlmCleanupEnabled && (
+                <>
+                  <div className="input-group">
+                    <span className="input-label">OpenRouter API Key</span>
+                    <div style={{ position: 'relative' }}>
+                      <input 
+                        id="input-api-key"
+                        type={showApiKey ? "text" : "password"} 
+                        value={apiKey} 
+                        onChange={(e) => setApiKey(e.target.value)}
+                        placeholder="sk-or-v1-..."
+                        className="text-input"
+                        style={{ paddingRight: '3rem' }}
+                      />
+                      <button 
+                        type="button"
+                        onClick={() => setShowApiKey(!showApiKey)}
+                        style={{
+                          position: 'absolute',
+                          right: '0.5rem',
+                          top: '50%',
+                          transform: 'translateY(-50%)',
+                          background: 'none',
+                          border: 'none',
+                          cursor: 'pointer',
+                          color: 'var(--text-secondary)',
+                          fontSize: '0.75rem',
+                          fontWeight: '500'
+                        }}
+                      >
+                        {showApiKey ? 'Hide' : 'Show'}
+                      </button>
+                    </div>
+                  </div>
+
+                  <div className="input-group">
+                    <span className="input-label">Free Clarification LLM Model</span>
+                    <select 
+                      id="select-llm-model"
+                      value={model} 
+                      onChange={(e) => setModel(e.target.value)} 
+                      className="select-input"
+                    >
+                      <option value="meta-llama/llama-3-8b-instruct:free">Llama 3 8B Instruct (Free)</option>
+                      <option value="google/gemma-2-9b-it:free">Gemma 2 9B IT (Free)</option>
+                      <option value="microsoft/phi-3-medium-128k-instruct:free">Phi 3 Medium 128k (Free)</option>
+                      <option value="qwen/qwen-2.5-72b-instruct:free">Qwen 2.5 72B Instruct (Free)</option>
+                    </select>
+                    <div className="pill-selector">
+                      <span 
+                        className={`pill ${model === 'meta-llama/llama-3-8b-instruct:free' ? 'active' : ''}`}
+                        onClick={() => setModel('meta-llama/llama-3-8b-instruct:free')}
+                      >
+                        Llama 3 8B
+                      </span>
+                      <span 
+                        className={`pill ${model === 'google/gemma-2-9b-it:free' ? 'active' : ''}`}
+                        onClick={() => setModel('google/gemma-2-9b-it:free')}
+                      >
+                        Gemma 2 9B
+                      </span>
+                      <span 
+                        className={`pill ${model === 'microsoft/phi-3-medium-128k-instruct:free' ? 'active' : ''}`}
+                        onClick={() => setModel('microsoft/phi-3-medium-128k-instruct:free')}
+                      >
+                        Phi 3
+                      </span>
+                    </div>
+                  </div>
+                </>
+              )}
+            </article>
+
+            {/* Prompt & Hotkeys Card */}
+            <article className="glass-panel settings-card">
+              <h2 className="section-title">
+                <Sparkles size={18} style={{ color: 'var(--accent-start)' }} /> AI Clarification Instructions
+              </h2>
+
+              <div className="input-group">
+                <span className="input-label">Refinement Prompt Template</span>
+                <textarea 
+                  id="textarea-prompt"
+                  value={cleanupPrompt} 
+                  onChange={(e) => setCleanupPrompt(e.target.value)}
+                  className="text-input textarea-input"
+                  placeholder="System instructions for cleaning up audio transcripts..."
+                />
+              </div>
+
+              <h2 className="section-title" style={{ marginTop: '2rem' }}>
+                <Keyboard size={18} style={{ color: 'var(--accent-start)' }} /> Keyboard & Desktop
+              </h2>
+
+              <div className="input-group">
+                <span className="input-label">Global Recording Shortcut</span>
+                {isElectron ? (
+                  <select 
+                    id="select-hotkey"
+                    value={hotkey} 
+                    onChange={handleHotkeyChange} 
+                    className="select-input"
+                  >
+                    <option value="Ctrl+Alt+D">Ctrl + Alt + D (Default)</option>
+                    <option value="Ctrl+Alt+Space">Ctrl + Alt + Space</option>
+                    <option value="Ctrl+Shift+V">Ctrl + Shift + V</option>
+                    <option value="Alt+Shift+D">Alt + Shift + D</option>
+                    <option value="Super+Alt+D">Win + Alt + D</option>
+                  </select>
+                ) : (
+                  <div style={{
+                    padding: '0.75rem',
+                    borderRadius: '0.5rem',
+                    background: 'rgba(239, 68, 68, 0.05)',
+                    border: '1px dashed var(--panel-border)',
+                    fontSize: '0.8125rem',
+                    color: 'var(--text-secondary)'
+                  }}>
+                    <p style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', fontWeight: '500', color: 'var(--danger)' }}>
+                      <AlertCircle size={14} /> Global shortcut requires Desktop App
+                    </p>
+                    <p style={{ marginTop: '0.25rem' }}>
+                      In PWA mode, you can toggle recording inside the app page, and your text will be copied to your clipboard.
+                    </p>
+                  </div>
+                )}
+              </div>
+            </article>
+          </section>
+
+          <footer className="electron-no-drag" style={{
+            marginTop: '3rem',
+            textAlign: 'center',
+            fontSize: '0.75rem',
+            color: 'var(--text-muted)',
+            display: 'flex',
+            justifyContent: 'center',
+            alignItems: 'center',
+            gap: '1rem'
+          }}>
+            <span>Vox Scribe PWA v1.0.0</span>
+            <span>&bull;</span>
+            <button 
+              onClick={() => {
+                if (isElectron) {
+                  window.electron.openExternal('https://openrouter.ai/models');
+                } else {
+                  window.open('https://openrouter.ai/models', '_blank');
+                }
+              }}
+              style={{ background: 'none', border: 'none', color: 'var(--accent-start)', cursor: 'pointer', display: 'inline-flex', alignItems: 'center', gap: '0.25rem' }}
+            >
+              Explore OpenRouter Models <ExternalLink size={10} />
+            </button>
+          </footer>
+        </main>
+      ) : (
+        // ==========================================
+        //      TINY FLOATING WIDGET VIEW (Win+H)
+        // ==========================================
+        <div className={`dictation-widget-container ${!isElectron ? 'pwa-floating' : ''} ${isRecording ? 'recording' : ''}`}>
+          {/* Drag handle for Electron */}
+          <div className="widget-drag-handle electron-draggable" title="Drag to reposition">
+            <GripVertical size={16} />
+          </div>
+
+          {/* Toggle mic recording */}
+          <button 
+            id="btn-widget-mic"
+            onClick={toggleRecording} 
+            className={`mic-button ${isRecording ? 'recording' : ''} electron-no-drag`}
+            title={isRecording ? "Stop dictation" : "Start dictation"}
+          >
+            {isRecording ? <MicOff size={16} /> : <Mic size={16} />}
+          </button>
+
+          {/* Visualizer bars when recording, or simple status text */}
+          {isRecording && speechEngine === 'web-speech' ? (
+            <div className="widget-status-text electron-no-drag" style={{ fontSize: '0.75rem', fontStyle: 'italic' }}>
+              {statusText}
+            </div>
+          ) : isRecording && speechEngine === 'openrouter-whisper' ? (
+            <div className="visualizer-container electron-no-drag">
+              <div className="visualizer-bars">
+                <span className="vis-bar"></span>
+                <span className="vis-bar"></span>
+                <span className="vis-bar"></span>
+                <span className="vis-bar"></span>
+                <span className="vis-bar"></span>
+                <span className="vis-bar"></span>
+                <span className="vis-bar"></span>
+              </div>
+              <span className="widget-status-text" style={{ paddingLeft: '0.25rem' }}>Listening...</span>
+            </div>
+          ) : (
+            <div className="widget-status-text electron-no-drag" style={{ color: (isElectron && speechEngine === 'web-speech') ? 'var(--danger)' : '' }}>
+              {isElectron && speechEngine === 'web-speech' && status === 'idle' 
+                ? '⚠️ Select Whisper in Settings' 
+                : statusText}
+            </div>
+          )}
+
+          {/* Actions */}
+          <div className="widget-actions electron-no-drag">
+            {/* Quick LLM Cleanup toggle indicator */}
+            <button 
+              id="btn-widget-toggle-cleanup"
+              onClick={() => setIsLlmCleanupEnabled(!isLlmCleanupEnabled)}
+              className="btn-widget"
+              title={`AI Cleanup is ${isLlmCleanupEnabled ? 'Enabled' : 'Disabled'}`}
+              style={{ position: 'relative' }}
+            >
+              <Sparkles size={14} style={{ color: isLlmCleanupEnabled ? 'var(--accent-start)' : 'var(--text-muted)' }} />
+              {isLlmCleanupEnabled && (
+                <span style={{
+                  position: 'absolute',
+                  top: '4px',
+                  right: '4px',
+                  width: '4px',
+                  height: '4px',
+                  borderRadius: '50%',
+                  backgroundColor: 'var(--accent-start)'
+                }} />
+              )}
+            </button>
+
+            {/* Back to settings dashboard */}
+            <button 
+              id="btn-widget-settings"
+              onClick={() => setView('settings')}
+              className="btn-widget"
+              title="Open Settings Dashboard"
+            >
+              <Settings size={14} />
+            </button>
+
+            {/* Close / Minimize */}
+            <button 
+              id="btn-widget-close"
+              onClick={() => {
+                if (isElectron) {
+                  // Simply switch back to settings or minimize, here we switch back to settings
+                  setView('settings');
+                } else {
+                  setView('settings');
+                }
+              }}
+              className="btn-widget"
+              title="Close Widget"
+            >
+              <X size={14} />
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* Floating toast message for clipboard notifications */}
+      <div className={`toast-notification ${showToast ? 'show' : ''}`}>
+        <Volume2 size={16} style={{ color: 'var(--accent-start)' }} />
+        <span>{toastMessage}</span>
+      </div>
+    </div>
+  );
+}
