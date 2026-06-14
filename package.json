@@ -9,7 +9,8 @@
     "build": "vite build",
     "lint": "eslint .",
     "preview": "vite preview",
-    "electron": "electron ."
+    "electron": "electron .",
+    "electron:dev": "electron . --dev"
   },
   "dependencies": {
     "lucide-react": "^1.17.0",

@@ -35,8 +35,8 @@ async function createWindow() {
     width: 800,
     height: 600,
     icon: path.join(__dirname, '../public/favicon.png'),
-    frame: false,
-    transparent: true,
+    frame: true,
+    transparent: false,
     alwaysOnTop: false,
     hasShadow: true,
     webPreferences: {
@@ -48,7 +48,7 @@ async function createWindow() {
   });
 
   // Simple load retry mechanism for dev mode (waits for Vite server)
-  const devUrl = 'http://localhost:5899';
+  const devUrl = 'http://127.0.0.1:5899';
   const maxRetries = 20;
   const retryDelay = 500;
 
@@ -73,11 +73,16 @@ async function createWindow() {
     }
   };
 
-  if (!app.isPackaged && process.env.NODE_ENV !== 'production') {
+  const isDev = process.argv.includes('--dev') || (!app.isPackaged && process.env.NODE_ENV === 'development');
+
+  if (isDev) {
     loadUrlWithRetry(devUrl);
   } else {
     mainWindow.loadFile(path.join(__dirname, '../dist/index.html'))
-      .then(() => mainWindow.show());
+      .then(() => {
+        mainWindow.show();
+        mainWindow.webContents.openDevTools();
+      });
   }
 
   // Register hotkey on load

@@ -5,6 +5,91 @@ import {
   Volume2, RefreshCw
 } from 'lucide-react';
 
+// Polyfill window.electron for WebView2
+if (window.chrome?.webview && !window.electron) {
+  const callbacks = [];
+  
+  window.chrome.webview.addEventListener('message', (event) => {
+    try {
+      const msg = JSON.parse(event.data);
+      if (msg.type === 'hotkey-triggered') {
+        callbacks.forEach(cb => cb());
+      }
+    } catch (e) {
+      console.error('Error parsing webview message:', e);
+    }
+  });
+
+  window.electron = {
+    resizeWindow: (width, height) => {
+      window.chrome.webview.postMessage(JSON.stringify({ type: 'resize-window', width, height }));
+    },
+    setAlwaysOnTop: (alwaysOnTop) => {
+      window.chrome.webview.postMessage(JSON.stringify({ type: 'set-always-on-top', alwaysOnTop }));
+    },
+    startWakeWord: () => {
+      window.chrome.webview.postMessage(JSON.stringify({ type: 'start-wake-word' }));
+    },
+    stopWakeWord: () => {
+      window.chrome.webview.postMessage(JSON.stringify({ type: 'stop-wake-word' }));
+    },
+    openExternal: (url) => {
+      window.chrome.webview.postMessage(JSON.stringify({ type: 'open-external', url }));
+    },
+    updateHotkey: (shortcut) => {
+      window.chrome.webview.postMessage(JSON.stringify({ type: 'update-hotkey', shortcut }));
+      return Promise.resolve(shortcut);
+    },
+    typeText: (text) => {
+      window.chrome.webview.postMessage(JSON.stringify({ type: 'type-text', text }));
+      return Promise.resolve({ success: true });
+    },
+    onHotkeyTriggered: (callback) => {
+      callbacks.push(callback);
+    },
+    proxyChatCompletion: async ({ apiKey, model, messages }) => {
+      try {
+        const response = await fetch('https://openrouter.ai/api/v1/chat/completions', {
+          method: 'POST',
+          headers: {
+            'Authorization': `Bearer ${apiKey}`,
+            'Content-Type': 'application/json',
+            'HTTP-Referer': 'https://voxscribe.app',
+            'X-Title': 'VoxScribe'
+          },
+          body: JSON.stringify({ model, messages })
+        });
+        const data = await response.json();
+        return { success: response.ok, data, error: response.ok ? null : 'API Error' };
+      } catch (e) {
+        return { success: false, error: e.message };
+      }
+    },
+    proxyAudioTranscription: async ({ apiKey, base64Audio, format }) => {
+      try {
+        const response = await fetch('https://openrouter.ai/api/v1/audio/transcriptions', {
+          method: 'POST',
+          headers: {
+            'Authorization': `Bearer ${apiKey}`,
+            'Content-Type': 'application/json'
+          },
+          body: JSON.stringify({
+            model: 'openai/whisper-1',
+            input_audio: {
+              data: base64Audio,
+              format: format
+            }
+          })
+        });
+        const data = await response.json();
+        return { success: response.ok, data, error: response.ok ? null : 'API Error' };
+      } catch (e) {
+        return { success: false, error: e.message };
+      }
+    }
+  };
+}
+
 export default function App() {
   // --- LocalStorage Settings Initializers ---
   const [apiKey, setApiKey] = useState(() => localStorage.getItem('vox_apiKey') || localStorage.getItem('echo_apiKey') || '');

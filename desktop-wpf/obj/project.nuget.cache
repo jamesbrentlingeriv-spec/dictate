@@ -1,0 +1,11 @@
+{
+  "version": 2,
+  "dgSpecHash": "ovxLlWkSLcE=",
+  "success": true,
+  "projectFilePath": "C:\\Users\\james\\Documents\\antigravity\\happy-darwin\\desktop-wpf\\desktop-wpf.csproj",
+  "expectedPackageFiles": [
+    "C:\\Users\\james\\.nuget\\packages\\microsoft.web.webview2\\1.0.4022.49\\microsoft.web.webview2.1.0.4022.49.nupkg.sha512",
+    "C:\\Users\\james\\.nuget\\packages\\system.speech\\10.0.9\\system.speech.10.0.9.nupkg.sha512"
+  ],
+  "logs": []
+}
