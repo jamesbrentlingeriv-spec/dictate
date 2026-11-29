@@ -1,8 +1,8 @@
-import React, { useState, useEffect, useRef } from 'react';
+import { useState, useEffect, useRef } from 'react';
 import { 
   Mic, MicOff, Settings, Sun, Moon, X, Sparkles, Cpu, 
-  Keyboard, GripVertical, Check, AlertCircle, ExternalLink, 
-  Volume2, RefreshCw
+  Keyboard, GripVertical, AlertCircle, ExternalLink, 
+  Volume2
 } from 'lucide-react';
 
 // Polyfill window.electron for WebView2
@@ -94,7 +94,11 @@ export default function App() {
   // --- LocalStorage Settings Initializers ---
   const [apiKey, setApiKey] = useState(() => localStorage.getItem('vox_apiKey') || localStorage.getItem('echo_apiKey') || '');
   const [model, setModel] = useState(() => localStorage.getItem('vox_model') || localStorage.getItem('echo_model') || 'meta-llama/llama-3-8b-instruct:free');
-  const [speechEngine, setSpeechEngine] = useState(() => localStorage.getItem('vox_speechEngine') || localStorage.getItem('echo_speechEngine') || 'web-speech');
+  const [speechEngine, setSpeechEngine] = useState(() => {
+    const saved = localStorage.getItem('vox_speechEngine') || localStorage.getItem('echo_speechEngine');
+    if (saved) return saved;
+    return window.electron ? 'openrouter-whisper' : 'web-speech';
+  });
   const [language, setLanguage] = useState(() => localStorage.getItem('vox_language') || localStorage.getItem('echo_language') || 'en-US');
   const [isLlmCleanupEnabled, setIsLlmCleanupEnabled] = useState(() => {
     const val = localStorage.getItem('vox_isLlmCleanupEnabled') || localStorage.getItem('echo_isLlmCleanupEnabled');
@@ -114,16 +118,17 @@ export default function App() {
   const [isRecording, setIsRecording] = useState(false);
   const [status, setStatus] = useState('idle'); // 'idle' | 'listening' | 'transcribing' | 'refining' | 'typing' | 'done' | 'error'
   const [statusText, setStatusText] = useState('Ready');
-  const [interimTranscript, setInterimTranscript] = useState('');
   const [showToast, setShowToast] = useState(false);
   const [toastMessage, setToastMessage] = useState('');
   const [showApiKey, setShowApiKey] = useState(false);
+  const [platformInfo, setPlatformInfo] = useState(null);
 
   // --- Refs for Recording & Stream ---
   const recognitionRef = useRef(null);
   const mediaRecorderRef = useRef(null);
   const audioChunksRef = useRef([]);
   const toggleRecordingRef = useRef(null);
+  const processCompletedSpeechRef = useRef(null);
 
   const isElectron = !!window.electron;
 
@@ -208,7 +213,7 @@ export default function App() {
         window.electron.stopWakeWord();
       }
       if (browserWakeWordRec) {
-        try { browserWakeWordRec.stop(); } catch(e) {}
+        try { browserWakeWordRec.stop(); } catch { /* ignore */ }
       }
     };
   }, [view, isRecording, language]);
@@ -258,12 +263,11 @@ export default function App() {
       }
       
       if (interim) {
-        setInterimTranscript(interim);
         setStatusText(interim);
       }
       
-      if (final) {
-        processCompletedSpeech(final);
+      if (final && processCompletedSpeechRef.current) {
+        processCompletedSpeechRef.current(final);
       }
     };
 
@@ -385,14 +389,26 @@ export default function App() {
             setStatus('idle');
             setStatusText('Ready');
           }, 1500);
+        } else if (result && result.copiedToClipboard) {
+          triggerToast('Copied to clipboard! Press Ctrl+V to paste.');
+          setStatus('done');
+          setStatusText('Copied!');
+          setTimeout(() => {
+            setStatus('idle');
+            setStatusText('Ready');
+          }, 1500);
         } else {
           throw new Error(result?.reason || 'Keystroke simulation failed');
         }
       } catch (err) {
         console.error(err);
         // Fallback to clipboard in Electron if typing fails
-        navigator.clipboard.writeText(finalOutput);
-        triggerToast('Failed to type automatically. Copied to Clipboard!');
+        try {
+          await navigator.clipboard.writeText(finalOutput);
+        } catch {
+          // Electron main process handles clipboard fallback when unfocused
+        }
+        triggerToast('Copied to clipboard! Press Ctrl+V to paste.');
         setStatus('idle');
         setStatusText('Ready');
       }
@@ -497,7 +513,6 @@ export default function App() {
 
   // --- Start Recording Handler ---
   const startRecording = async () => {
-    setInterimTranscript('');
     
     if (speechEngine === 'web-speech') {
       if (isElectron) {
@@ -519,7 +534,14 @@ export default function App() {
       // OpenRouter Whisper recording flow
       try {
         const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
-        const recorder = new MediaRecorder(stream, { mimeType: 'audio/webm' });
+        const mimeType = MediaRecorder.isTypeSupported('audio/webm;codecs=opus')
+          ? 'audio/webm;codecs=opus'
+          : MediaRecorder.isTypeSupported('audio/webm')
+            ? 'audio/webm'
+            : '';
+        const recorder = mimeType
+          ? new MediaRecorder(stream, { mimeType })
+          : new MediaRecorder(stream);
         
         audioChunksRef.current = [];
         
@@ -530,7 +552,7 @@ export default function App() {
         };
 
         recorder.onstop = () => {
-          const audioBlob = new Blob(audioChunksRef.current, { type: 'audio/webm' });
+          const audioBlob = new Blob(audioChunksRef.current, { type: mimeType || 'audio/webm' });
           // Stop all audio track streams to release hardware mic
           stream.getTracks().forEach(track => track.stop());
           transcribeAudioBlob(audioBlob);
@@ -545,7 +567,11 @@ export default function App() {
         console.error('Microphone access denied:', err);
         setStatus('error');
         setStatusText('Mic access denied');
-        triggerToast('Failed to access microphone. Please check permissions.');
+        if (platformInfo?.isSnap) {
+          triggerToast('Mic blocked by Snap. Run: sudo snap connect vox-scribe:audio-record');
+        } else {
+          triggerToast('Failed to access microphone. Please check permissions.');
+        }
       }
     }
   };
@@ -574,12 +600,13 @@ export default function App() {
     }
   };
 
-  // Keep toggleRecordingRef fresh for Electron hotkey closure
+  // Keep refs fresh for Electron hotkey and Web Speech callbacks
   useEffect(() => {
     toggleRecordingRef.current = toggleRecording;
-  }, [isRecording, speechEngine, apiKey, model, cleanupPrompt, isLlmCleanupEnabled]);
+    processCompletedSpeechRef.current = processCompletedSpeech;
+  });
 
-  // --- Listen to Electron Hotkeys ---
+  // --- Listen to Electron Hotkeys, Tray View Switches & Platform Info ---
   useEffect(() => {
     if (isElectron) {
       window.electron.onHotkeyTriggered(() => {
@@ -587,6 +614,24 @@ export default function App() {
           toggleRecordingRef.current();
         }
       });
+
+      if (window.electron.onSwitchView) {
+        window.electron.onSwitchView((targetView) => {
+          if (targetView === 'widget' || targetView === 'settings') {
+            setView(targetView);
+          }
+        });
+      }
+
+      if (window.electron.getPlatformInfo) {
+        window.electron.getPlatformInfo()
+          .then((info) => setPlatformInfo(info))
+          .catch((err) => console.error('Failed to read platform info:', err));
+      }
+
+      if (hotkey) {
+        window.electron.updateHotkey(hotkey).catch(() => {});
+      }
     }
   }, []);
 
@@ -596,8 +641,12 @@ export default function App() {
     setHotkey(newShortcut);
     if (isElectron) {
       window.electron.updateHotkey(newShortcut)
-        .then((activeShortcut) => {
-          console.log('Shortcut updated successfully in Electron:', activeShortcut);
+        .then((result) => {
+          if (result && typeof result === 'object' && result.success === false) {
+            triggerToast(result.error || `Failed to register shortcut ${newShortcut}`);
+          } else {
+            console.log('Shortcut updated successfully in Electron:', result?.shortcut || result);
+          }
         })
         .catch(err => console.error('Shortcut update failed:', err));
     }
@@ -717,76 +766,76 @@ export default function App() {
                 </label>
               </div>
 
-              {isLlmCleanupEnabled && (
-                <>
-                  <div className="input-group">
-                    <span className="input-label">OpenRouter API Key</span>
-                    <div style={{ position: 'relative' }}>
-                      <input 
-                        id="input-api-key"
-                        type={showApiKey ? "text" : "password"} 
-                        value={apiKey} 
-                        onChange={(e) => setApiKey(e.target.value)}
-                        placeholder="sk-or-v1-..."
-                        className="text-input"
-                        style={{ paddingRight: '3rem' }}
-                      />
-                      <button 
-                        type="button"
-                        onClick={() => setShowApiKey(!showApiKey)}
-                        style={{
-                          position: 'absolute',
-                          right: '0.5rem',
-                          top: '50%',
-                          transform: 'translateY(-50%)',
-                          background: 'none',
-                          border: 'none',
-                          cursor: 'pointer',
-                          color: 'var(--text-secondary)',
-                          fontSize: '0.75rem',
-                          fontWeight: '500'
-                        }}
-                      >
-                        {showApiKey ? 'Hide' : 'Show'}
-                      </button>
-                    </div>
-                  </div>
-
-                  <div className="input-group">
-                    <span className="input-label">Free Clarification LLM Model</span>
-                    <select 
-                      id="select-llm-model"
-                      value={model} 
-                      onChange={(e) => setModel(e.target.value)} 
-                      className="select-input"
+              {(isLlmCleanupEnabled || speechEngine === 'openrouter-whisper') && (
+                <div className="input-group">
+                  <span className="input-label">OpenRouter API Key</span>
+                  <div style={{ position: 'relative' }}>
+                    <input 
+                      id="input-api-key"
+                      type={showApiKey ? "text" : "password"} 
+                      value={apiKey} 
+                      onChange={(e) => setApiKey(e.target.value)}
+                      placeholder="sk-or-v1-..."
+                      className="text-input"
+                      style={{ paddingRight: '3rem' }}
+                    />
+                    <button 
+                      type="button"
+                      onClick={() => setShowApiKey(!showApiKey)}
+                      style={{
+                        position: 'absolute',
+                        right: '0.5rem',
+                        top: '50%',
+                        transform: 'translateY(-50%)',
+                        background: 'none',
+                        border: 'none',
+                        cursor: 'pointer',
+                        color: 'var(--text-secondary)',
+                        fontSize: '0.75rem',
+                        fontWeight: '500'
+                      }}
                     >
-                      <option value="meta-llama/llama-3-8b-instruct:free">Llama 3 8B Instruct (Free)</option>
-                      <option value="google/gemma-2-9b-it:free">Gemma 2 9B IT (Free)</option>
-                      <option value="microsoft/phi-3-medium-128k-instruct:free">Phi 3 Medium 128k (Free)</option>
-                      <option value="qwen/qwen-2.5-72b-instruct:free">Qwen 2.5 72B Instruct (Free)</option>
-                    </select>
-                    <div className="pill-selector">
-                      <span 
-                        className={`pill ${model === 'meta-llama/llama-3-8b-instruct:free' ? 'active' : ''}`}
-                        onClick={() => setModel('meta-llama/llama-3-8b-instruct:free')}
-                      >
-                        Llama 3 8B
-                      </span>
-                      <span 
-                        className={`pill ${model === 'google/gemma-2-9b-it:free' ? 'active' : ''}`}
-                        onClick={() => setModel('google/gemma-2-9b-it:free')}
-                      >
-                        Gemma 2 9B
-                      </span>
-                      <span 
-                        className={`pill ${model === 'microsoft/phi-3-medium-128k-instruct:free' ? 'active' : ''}`}
-                        onClick={() => setModel('microsoft/phi-3-medium-128k-instruct:free')}
-                      >
-                        Phi 3
-                      </span>
-                    </div>
+                      {showApiKey ? 'Hide' : 'Show'}
+                    </button>
                   </div>
-                </>
+                </div>
+              )}
+
+              {isLlmCleanupEnabled && (
+                <div className="input-group">
+                  <span className="input-label">Free Clarification LLM Model</span>
+                  <select 
+                    id="select-llm-model"
+                    value={model} 
+                    onChange={(e) => setModel(e.target.value)} 
+                    className="select-input"
+                  >
+                    <option value="meta-llama/llama-3-8b-instruct:free">Llama 3 8B Instruct (Free)</option>
+                    <option value="google/gemma-2-9b-it:free">Gemma 2 9B IT (Free)</option>
+                    <option value="microsoft/phi-3-medium-128k-instruct:free">Phi 3 Medium 128k (Free)</option>
+                    <option value="qwen/qwen-2.5-72b-instruct:free">Qwen 2.5 72B Instruct (Free)</option>
+                  </select>
+                  <div className="pill-selector">
+                    <span 
+                      className={`pill ${model === 'meta-llama/llama-3-8b-instruct:free' ? 'active' : ''}`}
+                      onClick={() => setModel('meta-llama/llama-3-8b-instruct:free')}
+                    >
+                      Llama 3 8B
+                    </span>
+                    <span 
+                      className={`pill ${model === 'google/gemma-2-9b-it:free' ? 'active' : ''}`}
+                      onClick={() => setModel('google/gemma-2-9b-it:free')}
+                    >
+                      Gemma 2 9B
+                    </span>
+                    <span 
+                      className={`pill ${model === 'microsoft/phi-3-medium-128k-instruct:free' ? 'active' : ''}`}
+                      onClick={() => setModel('microsoft/phi-3-medium-128k-instruct:free')}
+                    >
+                      Phi 3
+                    </span>
+                  </div>
+                </div>
               )}
             </article>
 
@@ -814,18 +863,43 @@ export default function App() {
               <div className="input-group">
                 <span className="input-label">Global Recording Shortcut</span>
                 {isElectron ? (
-                  <select 
-                    id="select-hotkey"
-                    value={hotkey} 
-                    onChange={handleHotkeyChange} 
-                    className="select-input"
-                  >
-                    <option value="Ctrl+Alt+D">Ctrl + Alt + D (Default)</option>
-                    <option value="Ctrl+Alt+Space">Ctrl + Alt + Space</option>
-                    <option value="Ctrl+Shift+V">Ctrl + Shift + V</option>
-                    <option value="Alt+Shift+D">Alt + Shift + D</option>
-                    <option value="Super+Alt+D">Win + Alt + D</option>
-                  </select>
+                  <>
+                    <select 
+                      id="select-hotkey"
+                      value={hotkey} 
+                      onChange={handleHotkeyChange} 
+                      className="select-input"
+                    >
+                      <option value="Ctrl+Alt+D">Ctrl + Alt + D (Default)</option>
+                      <option value="Ctrl+Alt+Space">Ctrl + Alt + Space</option>
+                      <option value="Ctrl+Shift+V">Ctrl + Shift + V</option>
+                      <option value="Alt+Shift+D">Alt + Shift + D</option>
+                      <option value="Super+Alt+D">
+                        {platformInfo?.platform === 'linux' ? 'Super + Alt + D' : 'Win + Alt + D'}
+                      </option>
+                    </select>
+                    {platformInfo?.platform === 'linux' && (
+                      <div style={{
+                        marginTop: '0.75rem',
+                        padding: '0.625rem 0.75rem',
+                        borderRadius: '0.5rem',
+                        background: 'var(--accent-glow)',
+                        border: '1px solid var(--panel-border)',
+                        fontSize: '0.75rem',
+                        color: 'var(--text-secondary)',
+                        lineHeight: '1.4'
+                      }}>
+                        <strong style={{ color: 'var(--text-primary)' }}>
+                          Linux ({platformInfo.sessionType.toUpperCase()}{platformInfo.isSnap ? ' • Snap' : ''}):
+                        </strong>{' '}
+                        {platformInfo.sessionType === 'wayland'
+                          ? 'You can also bind a system shortcut to "vox-scribe --toggle". Auto-paste uses wtype/ydotool or copies to clipboard.'
+                          : platformInfo.hasPasteHelper
+                            ? 'Native X11 auto-paste is ready (supports Ctrl+V and Ctrl+Shift+V in terminals).'
+                            : 'Auto-paste uses xdotool when installed, or copies safely to clipboard.'}
+                      </div>
+                    )}
+                  </>
                 ) : (
                   <div style={{
                     padding: '0.75rem',
@@ -857,7 +931,7 @@ export default function App() {
             alignItems: 'center',
             gap: '1rem'
           }}>
-            <span>Vox Scribe PWA v1.0.0</span>
+            <span>{isElectron ? 'Vox Scribe Desktop v1.0.0' : 'Vox Scribe PWA v1.0.0'}</span>
             <span>&bull;</span>
             <button 
               onClick={() => {

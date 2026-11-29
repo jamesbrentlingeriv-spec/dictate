@@ -10,6 +10,10 @@ lerna-debug.log*
 node_modules
 dist
 dist-ssr
+build
+release
+*.snap
+*.deb
 *.local
 
 # Editor directories and files

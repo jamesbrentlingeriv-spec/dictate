@@ -1,0 +1,96 @@
+name: vox-scribe
+title: Vox Scribe
+base: core24
+version: '1.0.0'
+summary: AI-driven system-wide voice dictation and cleanup
+description: |
+  Vox Scribe is an AI voice dictation desktop application for Linux.
+  Record your speech with a global shortcut or floating widget, transcribe
+  with OpenRouter Whisper, optionally clean up filler words and grammar with
+  an LLM, and automatically paste directly into your active Linux application.
+license: MIT
+grade: stable
+confinement: strict
+
+platforms:
+  amd64:
+  arm64:
+
+apps:
+  vox-scribe:
+    command: bin/vox-scribe
+    extensions: [gnome]
+    desktop: usr/share/applications/vox-scribe.desktop
+    plugs:
+      - desktop
+      - desktop-legacy
+      - wayland
+      - x11
+      - opengl
+      - gsettings
+      - home
+      - network
+      - audio-playback
+      - audio-record
+      - browser-support
+      - unity7
+      - screen-inhibit-control
+
+parts:
+  vox-scribe:
+    plugin: nil
+    source: .
+    build-packages:
+      - curl
+      - gcc
+      - libc6-dev
+      - xz-utils
+    stage-packages:
+      - libnspr4
+      - libnss3
+      - libxss1
+      - libxtst6
+      - libasound2t64
+    override-build: |
+      # Ensure Node.js 22 LTS is available in the build environment
+      if ! command -v node >/dev/null 2>&1 || [ "$(node -p 'process.versions.node.split(".")[0]')" -lt 20 ]; then
+        NODE_ARCH="x64"
+        [ "$CRAFT_ARCH_BUILD_FOR" = "arm64" ] && NODE_ARCH="arm64"
+        curl -fsSL "https://nodejs.org/dist/v22.14.0/node-v22.14.0-linux-${NODE_ARCH}.tar.xz" -o /tmp/node.tar.xz
+        tar -xJf /tmp/node.tar.xz -C /tmp
+        export PATH="/tmp/node-v22.14.0-linux-${NODE_ARCH}/bin:$PATH"
+      fi
+
+      npm ci
+      npm run dist:dir
+
+      UNPACKED="release/linux-unpacked"
+      [ -d "release/linux-arm64-unpacked" ] && UNPACKED="release/linux-arm64-unpacked"
+
+      mkdir -p "$CRAFT_PART_INSTALL/app" "$CRAFT_PART_INSTALL/bin" "$CRAFT_PART_INSTALL/usr/share/applications" "$CRAFT_PART_INSTALL/usr/share/icons/hicolor/512x512/apps"
+      cp -a "$UNPACKED/." "$CRAFT_PART_INSTALL/app/"
+      rm -f "$CRAFT_PART_INSTALL/app/chrome-sandbox"
+      cp -a build/bin/linux-paste "$CRAFT_PART_INSTALL/bin/linux-paste"
+      chmod 0755 "$CRAFT_PART_INSTALL/bin/linux-paste"
+
+      cp public/android-chrome-512x512.png "$CRAFT_PART_INSTALL/usr/share/icons/hicolor/512x512/apps/vox-scribe.png"
+
+      cat <<'EOF' > "$CRAFT_PART_INSTALL/bin/vox-scribe"
+      #!/bin/bash
+      set -euo pipefail
+      exec "$SNAP/app/vox-scribe" --no-sandbox "$@"
+      EOF
+      chmod 0755 "$CRAFT_PART_INSTALL/bin/vox-scribe"
+
+      cat <<'EOF' > "$CRAFT_PART_INSTALL/usr/share/applications/vox-scribe.desktop"
+      [Desktop Entry]
+      Name=Vox Scribe
+      Comment=AI-driven system-wide voice dictation and cleanup
+      Exec=vox-scribe %U
+      Icon=${SNAP}/usr/share/icons/hicolor/512x512/apps/vox-scribe.png
+      Terminal=false
+      Type=Application
+      Categories=Utility;AudioVideo;Audio;Accessibility;
+      Keywords=dictation;voice;speech;whisper;ai;transcription;
+      StartupWMClass=vox-scribe
+      EOF

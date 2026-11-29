@@ -1,87 +1,268 @@
-import { app, BrowserWindow, ipcMain, globalShortcut, clipboard, shell, screen } from 'electron';
+import {
+  app,
+  BrowserWindow,
+  ipcMain,
+  globalShortcut,
+  clipboard,
+  shell,
+  screen,
+  Menu,
+  Tray,
+  nativeImage,
+  session
+} from 'electron';
+import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
-import { exec, spawn } from 'child_process';
+import { exec, execFile, spawn } from 'child_process';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
+if (process.platform === 'linux') {
+  app.commandLine.appendSwitch('ozone-platform-hint', 'auto');
+  app.commandLine.appendSwitch('enable-features', 'GlobalShortcutsPortal');
+}
+
 let mainWindow = null;
+let tray = null;
 let currentHotkey = 'Ctrl+Alt+D';
+let wakeWordProcess = null;
+
+function resolveAssetPath(filename) {
+  const candidates = [
+    path.join(__dirname, '../dist', filename),
+    path.join(__dirname, '../public', filename),
+    path.join(process.resourcesPath || '', filename)
+  ];
+  for (const candidate of candidates) {
+    if (fs.existsSync(candidate)) {
+      return candidate;
+    }
+  }
+  return path.join(__dirname, '../public', filename);
+}
+
+function resolveLinuxPasteHelper() {
+  const candidates = [
+    app.isPackaged ? path.join(process.resourcesPath, 'bin', 'linux-paste') : null,
+    path.join(__dirname, '../build/bin/linux-paste'),
+    process.env.SNAP ? path.join(process.env.SNAP, 'bin', 'linux-paste') : null
+  ].filter(Boolean);
+
+  for (const candidate of candidates) {
+    try {
+      fs.accessSync(candidate, fs.constants.X_OK);
+      return candidate;
+    } catch {
+      // Try next candidate
+    }
+  }
+  return null;
+}
+
+function detectLinuxSessionType() {
+  if (process.platform !== 'linux') return process.platform;
+  const sessionType = (process.env.XDG_SESSION_TYPE || '').toLowerCase();
+  if (sessionType === 'wayland' || sessionType === 'x11') {
+    return sessionType;
+  }
+  if (process.env.WAYLAND_DISPLAY) return 'wayland';
+  if (process.env.DISPLAY) return 'x11';
+  return 'unknown';
+}
+
+function execFileAsync(command, args = [], timeoutMs = 4000) {
+  return new Promise((resolve) => {
+    execFile(command, args, { timeout: timeoutMs }, (error, stdout, stderr) => {
+      resolve({
+        ok: !error,
+        error: error ? error.message : null,
+        stdout: stdout ? stdout.toString().trim() : '',
+        stderr: stderr ? stderr.toString().trim() : ''
+      });
+    });
+  });
+}
+
+function updateTrayMenu() {
+  if (!tray) return;
+
+  const contextMenu = Menu.buildFromTemplate([
+    {
+      label: `Toggle Dictation (${currentHotkey})`,
+      click: () => {
+        if (mainWindow && !mainWindow.isDestroyed()) {
+          mainWindow.webContents.send('hotkey-triggered');
+        }
+      }
+    },
+    { type: 'separator' },
+    {
+      label: 'Open Settings',
+      click: () => {
+        if (mainWindow && !mainWindow.isDestroyed()) {
+          mainWindow.show();
+          if (mainWindow.isMinimized()) mainWindow.restore();
+          mainWindow.setFocusable(true);
+          mainWindow.focus();
+          mainWindow.webContents.send('switch-view', 'settings');
+        }
+      }
+    },
+    {
+      label: 'Floating Widget Mode',
+      click: () => {
+        if (mainWindow && !mainWindow.isDestroyed()) {
+          mainWindow.show();
+          mainWindow.webContents.send('switch-view', 'widget');
+        }
+      }
+    },
+    { type: 'separator' },
+    {
+      label: 'Quit Vox Scribe',
+      click: () => {
+        app.quit();
+      }
+    }
+  ]);
+
+  tray.setContextMenu(contextMenu);
+}
+
+function createTray() {
+  if (tray) return;
+  try {
+    const iconPath = resolveAssetPath('favicon.png');
+    const icon = nativeImage.createFromPath(iconPath);
+    if (icon.isEmpty()) return;
+
+    tray = new Tray(icon.resize({ width: 22, height: 22 }));
+    tray.setToolTip('Vox Scribe — AI Voice Dictation');
+    updateTrayMenu();
+
+    tray.on('click', () => {
+      if (!mainWindow || mainWindow.isDestroyed()) return;
+      if (mainWindow.isVisible()) {
+        if (mainWindow.isMinimized()) mainWindow.restore();
+        mainWindow.focus();
+      } else {
+        mainWindow.show();
+        mainWindow.focus();
+      }
+    });
+  } catch (err) {
+    console.warn('System tray unavailable in this desktop environment:', err.message);
+  }
+}
 
 function registerHotkey(shortcut) {
   globalShortcut.unregisterAll();
-  
+
   try {
     const success = globalShortcut.register(shortcut, () => {
-      if (mainWindow) {
+      if (mainWindow && !mainWindow.isDestroyed()) {
         mainWindow.webContents.send('hotkey-triggered');
       }
     });
-    
+
     if (success) {
       currentHotkey = shortcut;
+      updateTrayMenu();
       console.log(`Registered global hotkey: ${shortcut}`);
-    } else {
-      console.error(`Failed to register global hotkey: ${shortcut}`);
+      return { success: true, shortcut: currentHotkey };
     }
+
+    console.error(`Failed to register global hotkey: ${shortcut}`);
+    return {
+      success: false,
+      shortcut: currentHotkey,
+      error: `Could not register shortcut "${shortcut}" (it may be in use by your desktop environment).`
+    };
   } catch (err) {
     console.error('Error registering global hotkey:', err);
+    return { success: false, shortcut: currentHotkey, error: err.message };
   }
 }
 
 async function createWindow() {
+  const iconPath = resolveAssetPath('favicon.png');
+
+  Menu.setApplicationMenu(null);
+
   mainWindow = new BrowserWindow({
-    width: 800,
-    height: 600,
-    icon: path.join(__dirname, '../public/favicon.png'),
+    width: 820,
+    height: 640,
+    minWidth: 480,
+    minHeight: 400,
+    title: 'Vox Scribe',
+    icon: iconPath,
     frame: true,
+    autoHideMenuBar: true,
     transparent: false,
     alwaysOnTop: false,
     hasShadow: true,
+    backgroundColor: '#000000',
     webPreferences: {
       preload: path.join(__dirname, 'preload.js'),
       nodeIntegration: false,
-      contextIsolation: true,
+      contextIsolation: true
     },
-    show: false,
+    show: false
   });
+
+  mainWindow.setMenuBarVisibility(false);
 
   // Simple load retry mechanism for dev mode (waits for Vite server)
   const devUrl = 'http://127.0.0.1:5899';
   const maxRetries = 20;
   const retryDelay = 500;
 
+  const showInitialWindow = () => {
+    if (!mainWindow || mainWindow.isDestroyed()) return;
+    mainWindow.show();
+    if (process.argv.includes('--widget')) {
+      mainWindow.webContents.send('switch-view', 'widget');
+    }
+  };
+
   const loadUrlWithRetry = async (url) => {
     for (let i = 0; i < maxRetries; i++) {
       try {
         await mainWindow.loadURL(url);
-        mainWindow.show();
+        showInitialWindow();
         return;
-      } catch (err) {
+      } catch {
         console.log(`Vite dev server not ready yet. Retrying in ${retryDelay}ms... (${i + 1}/${maxRetries})`);
         await new Promise((resolve) => setTimeout(resolve, retryDelay));
       }
     }
-    
+
     // Fallback to build index
     try {
       await mainWindow.loadFile(path.join(__dirname, '../dist/index.html'));
-      mainWindow.show();
+      showInitialWindow();
     } catch (err) {
       console.error('Failed to load build fallback:', err);
     }
   };
 
   const isDev = process.argv.includes('--dev') || (!app.isPackaged && process.env.NODE_ENV === 'development');
+  const openDebugTools = isDev || process.env.VOX_DEBUG === '1';
 
   if (isDev) {
     loadUrlWithRetry(devUrl);
   } else {
     mainWindow.loadFile(path.join(__dirname, '../dist/index.html'))
       .then(() => {
-        mainWindow.show();
-        mainWindow.webContents.openDevTools();
+        showInitialWindow();
+        if (openDebugTools) {
+          mainWindow.webContents.openDevTools();
+        }
+      })
+      .catch((err) => {
+        console.error('Failed to load production index.html:', err);
       });
   }
 
@@ -101,18 +282,34 @@ const isPrimaryInstance = app.requestSingleInstanceLock(additionalData);
 if (!isPrimaryInstance) {
   app.quit();
 } else {
-  app.on('second-instance', () => {
-    if (mainWindow) {
-      // Toggle recording on second instance launch attempt
-      mainWindow.webContents.send('hotkey-triggered');
-      
+  app.on('second-instance', (_event, argv) => {
+    if (!mainWindow || mainWindow.isDestroyed()) return;
+
+    const isSilentToggle = Array.isArray(argv) && argv.includes('--toggle');
+    // Toggle recording on second instance launch attempt
+    mainWindow.webContents.send('hotkey-triggered');
+
+    if (!isSilentToggle) {
       if (mainWindow.isMinimized()) mainWindow.restore();
+      mainWindow.show();
       mainWindow.focus();
     }
   });
 
   app.whenReady().then(() => {
+    // Allow microphone & clipboard permissions in Electron renderer
+    session.defaultSession.setPermissionCheckHandler((_webContents, permission) => {
+      const allowed = ['media', 'microphone', 'audioCapture', 'clipboard-read', 'clipboard-sanitized-write'];
+      return allowed.includes(permission);
+    });
+
+    session.defaultSession.setPermissionRequestHandler((_webContents, permission, callback) => {
+      const allowed = ['media', 'microphone', 'audioCapture', 'clipboard-read', 'clipboard-sanitized-write'];
+      callback(allowed.includes(permission));
+    });
+
     createWindow();
+    createTray();
 
     app.on('activate', () => {
       if (BrowserWindow.getAllWindows().length === 0) createWindow();
@@ -129,79 +326,209 @@ app.on('window-all-closed', () => {
 app.on('will-quit', () => {
   globalShortcut.unregisterAll();
   stopWakeWordListener();
+  if (tray) {
+    tray.destroy();
+    tray = null;
+  }
 });
 
 // IPC communication handlers
-ipcMain.on('resize-window', (event, width, height) => {
-  if (mainWindow) {
-    mainWindow.setSize(width, height);
-    // Center window and disable focus if switching to dictation mode (very tiny)
-    if (width < 400 && height < 100) {
-      mainWindow.setFocusable(false);
-      const primaryDisplay = screen.getPrimaryDisplay();
-      const { width: scrWidth } = primaryDisplay.workAreaSize;
-      // Position at top center
-      mainWindow.setPosition(Math.floor((scrWidth - width) / 2), 60);
-    } else {
-      mainWindow.setFocusable(true);
-      mainWindow.focus();
-    }
+ipcMain.on('resize-window', (_event, width, height) => {
+  if (!mainWindow || mainWindow.isDestroyed()) return;
+
+  const isWidgetMode = width < 400 && height < 100;
+  const cursorPoint = screen.getCursorScreenPoint();
+  const activeDisplay = screen.getDisplayNearestPoint(cursorPoint) || screen.getPrimaryDisplay();
+  const { x: workX, y: workY, width: workWidth, height: workHeight } = activeDisplay.workArea;
+
+  if (isWidgetMode) {
+    mainWindow.setMenuBarVisibility(false);
+    mainWindow.setMinimumSize(width, height);
+    mainWindow.setResizable(false);
+    mainWindow.setContentSize(width, height);
+    mainWindow.setAlwaysOnTop(true, 'screen-saver');
+    mainWindow.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true });
+    mainWindow.setFocusable(false);
+
+    const targetX = Math.floor(workX + (workWidth - width) / 2);
+    const targetY = Math.floor(workY + 48);
+    mainWindow.setPosition(targetX, targetY);
+  } else {
+    mainWindow.setResizable(true);
+    mainWindow.setMinimumSize(480, 400);
+    mainWindow.setContentSize(width, height);
+    mainWindow.setAlwaysOnTop(false);
+    mainWindow.setVisibleOnAllWorkspaces(false);
+    mainWindow.setFocusable(true);
+
+    const targetX = Math.floor(workX + (workWidth - width) / 2);
+    const targetY = Math.floor(workY + Math.max(24, (workHeight - height) / 2));
+    mainWindow.setPosition(targetX, targetY);
+    mainWindow.focus();
   }
 });
 
-ipcMain.on('set-always-on-top', (event, alwaysOnTop) => {
-  if (mainWindow) {
+ipcMain.on('set-always-on-top', (_event, alwaysOnTop) => {
+  if (mainWindow && !mainWindow.isDestroyed()) {
     mainWindow.setAlwaysOnTop(alwaysOnTop, 'screen-saver');
+    mainWindow.setVisibleOnAllWorkspaces(Boolean(alwaysOnTop), { visibleOnFullScreen: true });
   }
 });
 
-ipcMain.on('open-external', (event, url) => {
-  shell.openExternal(url);
+ipcMain.on('open-external', (_event, url) => {
+  if (typeof url === 'string' && (url.startsWith('https://') || url.startsWith('http://'))) {
+    shell.openExternal(url);
+  }
 });
 
-ipcMain.handle('update-hotkey', (event, shortcut) => {
-  registerHotkey(shortcut);
-  return currentHotkey;
+ipcMain.handle('update-hotkey', (_event, shortcut) => {
+  return registerHotkey(shortcut);
 });
 
-// Windows keyboard simulation via clipboard & paste (SendKeys)
-ipcMain.handle('type-text', async (event, text) => {
-  if (process.platform !== 'win32') {
-    console.error('Typing simulation only supported on Windows in this implementation.');
-    return { success: false, reason: 'Unsupported platform' };
+ipcMain.handle('get-platform-info', () => {
+  return {
+    platform: process.platform,
+    sessionType: detectLinuxSessionType(),
+    isSnap: Boolean(process.env.SNAP),
+    hasPasteHelper: Boolean(resolveLinuxPasteHelper()),
+    hasWakeWord: process.platform === 'win32'
+  };
+});
+
+async function simulateLinuxPaste() {
+  const sessionType = detectLinuxSessionType();
+  const pasteHelper = resolveLinuxPasteHelper();
+
+  const attempts = [];
+
+  if (sessionType === 'wayland') {
+    attempts.push({ name: 'wtype', cmd: 'wtype', args: ['-M', 'ctrl', 'v', '-m', 'ctrl'] });
+    attempts.push({ name: 'ydotool', cmd: 'ydotool', args: ['key', '29:1', '47:1', '47:0', '29:0'] });
+    if (process.env.DISPLAY) {
+      if (pasteHelper) {
+        attempts.push({ name: 'linux-paste', cmd: pasteHelper, args: [] });
+      }
+      attempts.push({ name: 'xdotool', cmd: 'xdotool', args: ['key', '--clearmodifiers', 'ctrl+v'] });
+    }
+  } else {
+    if (pasteHelper) {
+      attempts.push({ name: 'linux-paste', cmd: pasteHelper, args: [] });
+    }
+    attempts.push({ name: 'xdotool', cmd: 'xdotool', args: ['key', '--clearmodifiers', 'ctrl+v'] });
   }
 
-  return new Promise((resolve) => {
+  let lastError = 'No Linux input simulation backend available';
+  for (const attempt of attempts) {
+    const res = await execFileAsync(attempt.cmd, attempt.args, 3000);
+    if (res.ok) {
+      return { success: true, method: attempt.name };
+    }
+    lastError = `${attempt.name}: ${res.stderr || res.error || 'failed'}`;
+  }
+
+  return { success: false, reason: lastError };
+}
+
+// Cross-platform keyboard simulation via clipboard & paste
+ipcMain.handle('type-text', async (_event, text) => {
+  if (typeof text !== 'string' || !text.length) {
+    return { success: false, reason: 'Empty text' };
+  }
+
+  if (process.platform === 'linux') {
     try {
-      // 1. Save original clipboard text
       const oldText = clipboard.readText();
-      
-      // 2. Set clipboard to transcribed text
       clipboard.writeText(text);
 
-      // 3. Run PowerShell to send Ctrl+V keystroke to active application
-      const psCommand = `powershell -NoProfile -Command "(New-Object -ComObject WScript.Shell).SendKeys('^v')"`;
-      
-      exec(psCommand, (error) => {
-        // 4. Restore original clipboard content after a brief delay
+      // Give the X11/Wayland clipboard selection a moment to settle
+      await new Promise((resolve) => setTimeout(resolve, 40));
+
+      const pasteResult = await simulateLinuxPaste();
+      if (pasteResult.success) {
         setTimeout(() => {
           if (oldText) {
             clipboard.writeText(oldText);
           } else {
             clipboard.clear();
           }
-          resolve({ success: !error });
-        }, 150);
-      });
+        }, 300);
+        return { success: true, method: pasteResult.method };
+      }
+
+      // Keep transcribed text in clipboard if automatic paste failed
+      return {
+        success: false,
+        copiedToClipboard: true,
+        reason: pasteResult.reason
+      };
     } catch (err) {
-      console.error('Error typing text:', err);
-      resolve({ success: false, error: err.message });
+      console.error('Linux paste simulation error:', err);
+      try {
+        clipboard.writeText(text);
+      } catch {
+        // Ignore secondary clipboard errors
+      }
+      return { success: false, copiedToClipboard: true, reason: err.message };
     }
-  });
+  }
+
+  if (process.platform === 'darwin') {
+    try {
+      const oldText = clipboard.readText();
+      clipboard.writeText(text);
+      await new Promise((resolve) => setTimeout(resolve, 40));
+      const res = await execFileAsync('osascript', [
+        '-e',
+        'tell application "System Events" to keystroke "v" using command down'
+      ]);
+      if (res.ok) {
+        setTimeout(() => {
+          if (oldText) clipboard.writeText(oldText);
+          else clipboard.clear();
+        }, 250);
+        return { success: true, method: 'osascript' };
+      }
+      return { success: false, copiedToClipboard: true, reason: res.stderr || res.error };
+    } catch (err) {
+      return { success: false, copiedToClipboard: true, reason: err.message };
+    }
+  }
+
+  if (process.platform === 'win32') {
+    return new Promise((resolve) => {
+      try {
+        const oldText = clipboard.readText();
+        clipboard.writeText(text);
+
+        const psCommand = `powershell -NoProfile -Command "(New-Object -ComObject WScript.Shell).SendKeys('^v')"`;
+
+        exec(psCommand, (error) => {
+          if (error) {
+            resolve({ success: false, copiedToClipboard: true, reason: error.message });
+            return;
+          }
+          setTimeout(() => {
+            if (oldText) {
+              clipboard.writeText(oldText);
+            } else {
+              clipboard.clear();
+            }
+            resolve({ success: true, method: 'powershell' });
+          }, 150);
+        });
+      } catch (err) {
+        console.error('Error typing text:', err);
+        resolve({ success: false, copiedToClipboard: true, error: err.message });
+      }
+    });
+  }
+
+  clipboard.writeText(text);
+  return { success: false, copiedToClipboard: true, reason: 'Unsupported platform' };
 });
 
 // Proxy OpenRouter chat completions (bypasses browser CORS checks)
-ipcMain.handle('openrouter-chat-completion', async (event, { apiKey, model, messages }) => {
+ipcMain.handle('openrouter-chat-completion', async (_event, { apiKey, model, messages }) => {
   try {
     const response = await fetch('https://openrouter.ai/api/v1/chat/completions', {
       method: 'POST',
@@ -212,16 +539,16 @@ ipcMain.handle('openrouter-chat-completion', async (event, { apiKey, model, mess
         'X-Title': 'VoxScribe'
       },
       body: JSON.stringify({
-        model: model,
-        messages: messages
+        model,
+        messages
       })
     });
-    
+
     if (!response.ok) {
       const errorText = await response.text();
       throw new Error(`OpenRouter HTTP ${response.status}: ${errorText}`);
     }
-    
+
     const data = await response.json();
     return { success: true, data };
   } catch (err) {
@@ -231,7 +558,7 @@ ipcMain.handle('openrouter-chat-completion', async (event, { apiKey, model, mess
 });
 
 // Proxy OpenRouter Whisper audio transcription (bypasses browser CORS checks)
-ipcMain.handle('openrouter-audio-transcription', async (event, { apiKey, base64Audio, format }) => {
+ipcMain.handle('openrouter-audio-transcription', async (_event, { apiKey, base64Audio, format }) => {
   try {
     const response = await fetch('https://openrouter.ai/api/v1/audio/transcriptions', {
       method: 'POST',
@@ -243,16 +570,16 @@ ipcMain.handle('openrouter-audio-transcription', async (event, { apiKey, base64A
         model: 'openai/whisper-1',
         input_audio: {
           data: base64Audio,
-          format: format
+          format
         }
       })
     });
-    
+
     if (!response.ok) {
       const errorText = await response.text();
       throw new Error(`OpenRouter Whisper HTTP ${response.status}: ${errorText}`);
     }
-    
+
     const data = await response.json();
     return { success: true, data };
   } catch (err) {
@@ -261,11 +588,13 @@ ipcMain.handle('openrouter-audio-transcription', async (event, { apiKey, base64A
   }
 });
 
-let wakeWordProcess = null;
-
 function startWakeWordListener() {
   if (wakeWordProcess) return;
-  
+  if (process.platform !== 'win32') {
+    // Native System.Speech wake word is Windows-only; Linux uses global shortcuts / tray / --toggle
+    return;
+  }
+
   const psCommand = `
     Add-Type -AssemblyName System.Speech
     $rec = New-Object System.Speech.Recognition.SpeechRecognitionEngine
@@ -287,36 +616,52 @@ function startWakeWordListener() {
       }
     }
   `;
-  
+
   try {
     wakeWordProcess = spawn('powershell', ['-NoProfile', '-Command', psCommand]);
-    
+
+    wakeWordProcess.on('error', (err) => {
+      console.error('Wake word process error:', err.message);
+      wakeWordProcess = null;
+    });
+
     wakeWordProcess.stdout.on('data', (data) => {
       const message = data.toString().trim();
       if (message.includes('WAKE_WORD_DETECTED')) {
         console.log('Wake word heard via PowerShell!');
-        if (mainWindow) {
+        if (mainWindow && !mainWindow.isDestroyed()) {
           mainWindow.webContents.send('hotkey-triggered');
         }
       }
     });
-    
+
     wakeWordProcess.on('close', () => {
       wakeWordProcess = null;
     });
   } catch (err) {
     console.error('Failed to spawn wake word process:', err);
+    wakeWordProcess = null;
   }
 }
 
 function stopWakeWordListener() {
-  if (wakeWordProcess) {
-    try {
-      exec('taskkill /F /PID ' + wakeWordProcess.pid);
-    } catch (e) {
-      wakeWordProcess.kill();
+  if (!wakeWordProcess) return;
+
+  const proc = wakeWordProcess;
+  wakeWordProcess = null;
+
+  try {
+    if (process.platform === 'win32' && proc.pid) {
+      exec(`taskkill /F /PID ${proc.pid}`);
+    } else {
+      proc.kill('SIGTERM');
     }
-    wakeWordProcess = null;
+  } catch {
+    try {
+      proc.kill();
+    } catch {
+      // Ignore already exited process
+    }
   }
 }
 
