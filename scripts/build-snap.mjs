@@ -175,7 +175,6 @@ environment:
 apps:
   vox-scribe:
     command: bin/vox-scribe
-    desktop: meta/gui/vox-scribe.desktop
     command-chain:
     - snap/command-chain/gpu-2404-wrapper
     - snap/command-chain/desktop-launch
@@ -236,6 +235,9 @@ writeExecutable('bin/vox-scribe', launcher);
 
 fs.writeFileSync(path.join(stageDir, 'meta', 'gui', 'vox-scribe.desktop'), desktopEntry, 'utf8');
 fs.writeFileSync(path.join(stageDir, 'meta', 'snap.yaml'), snapYaml, 'utf8');
+fs.chmodSync(path.join(stageDir, 'meta', 'gui', 'vox-scribe.desktop'), 0o644);
+fs.chmodSync(path.join(stageDir, 'meta', 'gui', 'vox-scribe.png'), 0o644);
+fs.chmodSync(path.join(stageDir, 'meta', 'snap.yaml'), 0o644);
 
 console.log('Validating Snap metadata skeleton...');
 execFileSync('snap', ['pack', '--check-skeleton', stageDir], { stdio: 'inherit' });
