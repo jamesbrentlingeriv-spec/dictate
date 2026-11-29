@@ -6,7 +6,7 @@ AI-driven system-wide voice dictation and cleanup desktop application built with
 
 - **Native X11 auto-paste (`linux-paste`)**: Self-contained X11/XTest helper bundled with the app (no external `xdotool` install required). Automatically sends `Ctrl+Shift+V` when a Linux terminal emulator is focused and `Ctrl+V` for all other applications, while preserving your existing clipboard.
 - **Wayland support**: Uses `wtype` or `ydotool` when installed, or falls back to XWayland / safe clipboard copy. Also supports `--toggle` so you can bind a native GNOME/KDE/Hyprland/Cinnamon shortcut to `vox-scribe --toggle`.
-- **Global shortcuts & system tray**: System-wide recording hotkey (default `Ctrl+Alt+D`), floating always-on-top dictation widget, and native desktop tray menu.
+- **Global shortcuts & system tray**: System-wide recording hotkey (default `Super+H` — press once to start recording, press again to stop and transcribe), floating always-on-top dictation widget, and native desktop tray menu.
 - **OpenRouter Whisper + LLM cleanup**: Records microphone audio via Chromium/Electron `MediaRecorder`, transcribes via OpenRouter Whisper, and optionally refines filler words/grammar via OpenRouter LLMs.
 
 ## Installing the Built Packages

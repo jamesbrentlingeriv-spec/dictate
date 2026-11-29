@@ -112,6 +112,8 @@ set -euo pipefail
 
 export SNAP_DESKTOP_RUNTIME="\${SNAP}/gnome-platform"
 export ELECTRON_IS_DEV=0
+# Clear host desktop GTK_MODULES (e.g. xapp-gtk3-module / atk-bridge) not present in strict Snap confinement
+unset GTK_MODULES
 
 # Ensure shared libraries from Electron, core24, and gnome-46-2404 are discoverable
 ARCH_TRIPLET="x86_64-linux-gnu"
@@ -214,6 +216,8 @@ plugs:
     target: $SNAP/data-dir/sounds
     default-provider: gtk-common-themes
 layout:
+  /usr/lib/x86_64-linux-gnu/libproxy:
+    bind: $SNAP/gnome-platform/usr/lib/x86_64-linux-gnu/libproxy
   /usr/share/libdrm:
     bind: $SNAP/gpu-2404/libdrm
   /usr/share/drirc.d:

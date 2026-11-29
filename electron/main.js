@@ -26,7 +26,7 @@ if (process.platform === 'linux') {
 
 let mainWindow = null;
 let tray = null;
-let currentHotkey = 'Ctrl+Alt+D';
+let currentHotkey = 'Super+H';
 let wakeWordProcess = null;
 
 function resolveAssetPath(filename) {

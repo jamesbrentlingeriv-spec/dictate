@@ -108,7 +108,17 @@ export default function App() {
     return localStorage.getItem('vox_cleanupPrompt') || localStorage.getItem('echo_cleanupPrompt') || 
       "You are an AI assistant helping with voice dictation typing. Clean up the following transcribed speech. Remove stuttering, filler words (like 'um', 'uh', 'you know', 'like'), correct any obvious grammar/spelling errors, and make it run smoothly while strictly preserving the speaker's original meaning, intent, and tone. Do not add any introductory or concluding comments, only output the cleaned-up transcript itself.";
   });
-  const [hotkey, setHotkey] = useState(() => localStorage.getItem('vox_hotkey') || localStorage.getItem('echo_hotkey') || 'Ctrl+Alt+D');
+  const [hotkey, setHotkey] = useState(() => {
+    const saved = localStorage.getItem('vox_hotkey') || localStorage.getItem('echo_hotkey');
+    const migrated = localStorage.getItem('vox_hotkey_migrated_super_h');
+    if (!migrated) {
+      localStorage.setItem('vox_hotkey_migrated_super_h', 'true');
+      if (!saved || saved === 'Ctrl+Alt+D') {
+        return 'Super+H';
+      }
+    }
+    return saved || 'Super+H';
+  });
   const [theme, setTheme] = useState(() => localStorage.getItem('vox_theme') || localStorage.getItem('echo_theme') || 'dark');
   
   // --- View Mode State ('settings' | 'widget') ---
@@ -127,6 +137,8 @@ export default function App() {
   const recognitionRef = useRef(null);
   const mediaRecorderRef = useRef(null);
   const audioChunksRef = useRef([]);
+  const isRecordingRef = useRef(false);
+  const isStartingRef = useRef(false);
   const toggleRecordingRef = useRef(null);
   const processCompletedSpeechRef = useRef(null);
 
@@ -232,6 +244,7 @@ export default function App() {
     rec.lang = language;
 
     rec.onstart = () => {
+      isRecordingRef.current = true;
       setIsRecording(true);
       setStatus('listening');
       setStatusText('Listening...');
@@ -242,11 +255,13 @@ export default function App() {
       if (e.error !== 'no-speech') {
         setStatus('error');
         setStatusText(`Error: ${e.error}`);
+        isRecordingRef.current = false;
         setIsRecording(false);
       }
     };
 
     rec.onend = () => {
+      isRecordingRef.current = false;
       setIsRecording(false);
     };
 
@@ -513,7 +528,10 @@ export default function App() {
 
   // --- Start Recording Handler ---
   const startRecording = async () => {
-    
+    if (isRecordingRef.current || isStartingRef.current) {
+      return;
+    }
+
     if (speechEngine === 'web-speech') {
       if (isElectron) {
         triggerToast('Web Speech API is not supported on Desktop. Please select OpenRouter Whisper in Settings.');
@@ -532,6 +550,7 @@ export default function App() {
       }
     } else {
       // OpenRouter Whisper recording flow
+      isStartingRef.current = true;
       try {
         const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
         const mimeType = MediaRecorder.isTypeSupported('audio/webm;codecs=opus')
@@ -552,19 +571,29 @@ export default function App() {
         };
 
         recorder.onstop = () => {
+          isRecordingRef.current = false;
+          setIsRecording(false);
           const audioBlob = new Blob(audioChunksRef.current, { type: mimeType || 'audio/webm' });
           // Stop all audio track streams to release hardware mic
           stream.getTracks().forEach(track => track.stop());
+          if (audioBlob.size === 0) {
+            setStatus('idle');
+            setStatusText('Ready');
+            return;
+          }
           transcribeAudioBlob(audioBlob);
         };
 
         mediaRecorderRef.current = recorder;
         recorder.start();
+        isRecordingRef.current = true;
         setIsRecording(true);
         setStatus('listening');
         setStatusText('Listening...');
       } catch (err) {
         console.error('Microphone access denied:', err);
+        isRecordingRef.current = false;
+        setIsRecording(false);
         setStatus('error');
         setStatusText('Mic access denied');
         if (platformInfo?.isSnap) {
@@ -572,6 +601,8 @@ export default function App() {
         } else {
           triggerToast('Failed to access microphone. Please check permissions.');
         }
+      } finally {
+        isStartingRef.current = false;
       }
     }
   };
@@ -581,11 +612,19 @@ export default function App() {
     if (speechEngine === 'web-speech') {
       if (recognitionRef.current) {
         recognitionRef.current.stop();
+        isRecordingRef.current = false;
         setIsRecording(false);
       }
     } else {
-      if (mediaRecorderRef.current && mediaRecorderRef.current.state !== 'inactive') {
-        mediaRecorderRef.current.stop();
+      const recorder = mediaRecorderRef.current;
+      if (recorder && recorder.state !== 'inactive') {
+        isRecordingRef.current = false;
+        setIsRecording(false);
+        setStatus('transcribing');
+        setStatusText('Transcribing audio...');
+        recorder.stop();
+      } else {
+        isRecordingRef.current = false;
         setIsRecording(false);
       }
     }
@@ -593,7 +632,7 @@ export default function App() {
 
   // --- Toggle Recording Wrapper ---
   const toggleRecording = () => {
-    if (isRecording) {
+    if (isRecordingRef.current || (mediaRecorderRef.current && mediaRecorderRef.current.state === 'recording')) {
       stopRecording();
     } else {
       startRecording();
@@ -669,8 +708,13 @@ export default function App() {
             
             <div style={{ display: 'flex', alignItems: 'center', gap: '0.75rem' }}>
               {isElectron ? (
-                <span className="status-badge" id="env-badge-desktop">
-                  <span className="pulse-dot"></span> Desktop Active
+                <span
+                  className="status-badge"
+                  id="env-badge-desktop"
+                  style={isRecording ? { borderColor: 'var(--danger)', color: 'var(--danger)' } : undefined}
+                >
+                  <span className="pulse-dot"></span>{' '}
+                  {status !== 'idle' ? statusText : 'Desktop Active'}
                 </span>
               ) : (
                 <span className="status-badge inactive" id="env-badge-web">
@@ -870,7 +914,10 @@ export default function App() {
                       onChange={handleHotkeyChange} 
                       className="select-input"
                     >
-                      <option value="Ctrl+Alt+D">Ctrl + Alt + D (Default)</option>
+                      <option value="Super+H">
+                        {platformInfo?.platform === 'linux' ? 'Super + H (Default)' : 'Win + H (Default)'}
+                      </option>
+                      <option value="Ctrl+Alt+D">Ctrl + Alt + D</option>
                       <option value="Ctrl+Alt+Space">Ctrl + Alt + Space</option>
                       <option value="Ctrl+Shift+V">Ctrl + Shift + V</option>
                       <option value="Alt+Shift+D">Alt + Shift + D</option>
