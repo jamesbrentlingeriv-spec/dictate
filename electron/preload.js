@@ -4,9 +4,18 @@ contextBridge.exposeInMainWorld('electron', {
   isElectron: true,
   platform: process.platform,
 
-  // Let renderer know if it should switch between tiny float or full settings
+  // Legacy resize/alwaysOnTop plus dedicated frameless minimal widget orb
   resizeWindow: (width, height) => ipcRenderer.send('resize-window', width, height),
   setAlwaysOnTop: (alwaysOnTop) => ipcRenderer.send('set-always-on-top', alwaysOnTop),
+  setWidgetMode: (enabled) => ipcRenderer.send('set-widget-mode', Boolean(enabled)),
+  syncWidgetState: (state) => ipcRenderer.send('widget-state-sync', state),
+  onWidgetStateUpdate: (callback) => {
+    ipcRenderer.removeAllListeners('widget-state-update');
+    ipcRenderer.on('widget-state-update', (_event, state) => callback(state));
+  },
+  widgetToggleRecording: () => ipcRenderer.send('widget-toggle-recording'),
+  widgetMoveBy: (dx, dy) => ipcRenderer.send('widget-move-by', dx, dy),
+  widgetShowMenu: () => ipcRenderer.send('widget-context-menu'),
 
   // Register a listener for global hotkeys triggered from OS
   onHotkeyTriggered: (callback) => {

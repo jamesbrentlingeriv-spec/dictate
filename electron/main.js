@@ -22,12 +22,21 @@ const __dirname = path.dirname(__filename);
 if (process.platform === 'linux') {
   app.commandLine.appendSwitch('ozone-platform-hint', 'auto');
   app.commandLine.appendSwitch('enable-features', 'GlobalShortcutsPortal');
+  app.commandLine.appendSwitch('enable-transparent-visuals');
 }
 
 let mainWindow = null;
+let widgetWindow = null;
 let tray = null;
 let currentHotkey = 'Super+H';
 let wakeWordProcess = null;
+let isWidgetModeActive = false;
+let lastWidgetState = {
+  isRecording: false,
+  status: 'idle',
+  statusText: 'Ready',
+  hotkey: 'Super+H'
+};
 
 function resolveAssetPath(filename) {
   const candidates = [
@@ -85,6 +94,108 @@ function execFileAsync(command, args = [], timeoutMs = 4000) {
   });
 }
 
+function showSettingsMode() {
+  isWidgetModeActive = false;
+  if (widgetWindow && !widgetWindow.isDestroyed()) {
+    widgetWindow.hide();
+  }
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    mainWindow.show();
+    if (mainWindow.isMinimized()) mainWindow.restore();
+    mainWindow.setFocusable(true);
+    mainWindow.focus();
+    mainWindow.webContents.send('switch-view', 'settings');
+  }
+}
+
+function createWidgetWindow() {
+  if (widgetWindow && !widgetWindow.isDestroyed()) {
+    return widgetWindow;
+  }
+
+  const iconPath = resolveAssetPath('favicon.png');
+  const cursorPoint = screen.getCursorScreenPoint();
+  const activeDisplay = screen.getDisplayNearestPoint(cursorPoint) || screen.getPrimaryDisplay();
+  const { x: workX, y: workY, width: workWidth } = activeDisplay.workArea;
+  const orbWindowSize = 68;
+  const targetX = Math.floor(workX + (workWidth - orbWindowSize) / 2);
+  const targetY = Math.floor(workY + 28);
+
+  widgetWindow = new BrowserWindow({
+    width: orbWindowSize,
+    height: orbWindowSize,
+    x: targetX,
+    y: targetY,
+    title: 'Vox Scribe',
+    icon: iconPath,
+    frame: false,
+    transparent: true,
+    backgroundColor: '#00000000',
+    hasShadow: false,
+    resizable: false,
+    maximizable: false,
+    minimizable: false,
+    fullscreenable: false,
+    skipTaskbar: true,
+    alwaysOnTop: true,
+    focusable: false,
+    webPreferences: {
+      preload: path.join(__dirname, 'preload.js'),
+      nodeIntegration: false,
+      contextIsolation: true,
+      backgroundThrottling: false
+    },
+    show: false
+  });
+
+  const isDev = process.argv.includes('--dev') || (!app.isPackaged && process.env.NODE_ENV === 'development');
+  const showOrb = () => {
+    if (!widgetWindow || widgetWindow.isDestroyed()) return;
+    widgetWindow.setAlwaysOnTop(true, 'screen-saver');
+    widgetWindow.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true });
+    widgetWindow.webContents.send('widget-state-update', {
+      ...lastWidgetState,
+      hotkey: currentHotkey
+    });
+    if (isWidgetModeActive) {
+      widgetWindow.showInactive();
+    }
+  };
+
+  widgetWindow.webContents.once('did-finish-load', showOrb);
+
+  if (isDev) {
+    widgetWindow.loadURL('http://127.0.0.1:5899/#widget-orb').catch(() => {
+      widgetWindow.loadFile(path.join(__dirname, '../dist/index.html'), { hash: 'widget-orb' });
+    });
+  } else {
+    widgetWindow.loadFile(path.join(__dirname, '../dist/index.html'), { hash: 'widget-orb' });
+  }
+
+  widgetWindow.on('closed', () => {
+    widgetWindow = null;
+  });
+
+  return widgetWindow;
+}
+
+function showWidgetMode() {
+  isWidgetModeActive = true;
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    mainWindow.hide();
+  }
+  const win = createWidgetWindow();
+  if (win && !win.isDestroyed() && !win.webContents.isLoading()) {
+    win.setAlwaysOnTop(true, 'screen-saver');
+    win.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true });
+    win.webContents.send('widget-state-update', {
+      ...lastWidgetState,
+      hotkey: currentHotkey
+    });
+    win.showInactive();
+  }
+}
+
 function updateTrayMenu() {
   if (!tray) return;
 
@@ -101,22 +212,16 @@ function updateTrayMenu() {
     {
       label: 'Open Settings',
       click: () => {
-        if (mainWindow && !mainWindow.isDestroyed()) {
-          mainWindow.show();
-          if (mainWindow.isMinimized()) mainWindow.restore();
-          mainWindow.setFocusable(true);
-          mainWindow.focus();
-          mainWindow.webContents.send('switch-view', 'settings');
-        }
+        showSettingsMode();
       }
     },
     {
       label: 'Floating Widget Mode',
       click: () => {
         if (mainWindow && !mainWindow.isDestroyed()) {
-          mainWindow.show();
           mainWindow.webContents.send('switch-view', 'widget');
         }
+        showWidgetMode();
       }
     },
     { type: 'separator' },
@@ -144,11 +249,10 @@ function createTray() {
 
     tray.on('click', () => {
       if (!mainWindow || mainWindow.isDestroyed()) return;
-      if (mainWindow.isVisible()) {
-        if (mainWindow.isMinimized()) mainWindow.restore();
-        mainWindow.focus();
+      if (isWidgetModeActive || !mainWindow.isVisible()) {
+        showSettingsMode();
       } else {
-        mainWindow.show();
+        if (mainWindow.isMinimized()) mainWindow.restore();
         mainWindow.focus();
       }
     });
@@ -169,6 +273,10 @@ function registerHotkey(shortcut) {
 
     if (success) {
       currentHotkey = shortcut;
+      lastWidgetState = { ...lastWidgetState, hotkey: currentHotkey };
+      if (widgetWindow && !widgetWindow.isDestroyed()) {
+        widgetWindow.webContents.send('widget-state-update', lastWidgetState);
+      }
       updateTrayMenu();
       console.log(`Registered global hotkey: ${shortcut}`);
       return { success: true, shortcut: currentHotkey };
@@ -207,7 +315,8 @@ async function createWindow() {
     webPreferences: {
       preload: path.join(__dirname, 'preload.js'),
       nodeIntegration: false,
-      contextIsolation: true
+      contextIsolation: true,
+      backgroundThrottling: false
     },
     show: false
   });
@@ -221,9 +330,11 @@ async function createWindow() {
 
   const showInitialWindow = () => {
     if (!mainWindow || mainWindow.isDestroyed()) return;
-    mainWindow.show();
     if (process.argv.includes('--widget')) {
       mainWindow.webContents.send('switch-view', 'widget');
+      showWidgetMode();
+    } else {
+      mainWindow.show();
     }
   };
 
@@ -271,6 +382,10 @@ async function createWindow() {
 
   mainWindow.on('closed', () => {
     stopWakeWordListener();
+    if (widgetWindow && !widgetWindow.isDestroyed()) {
+      widgetWindow.destroy();
+      widgetWindow = null;
+    }
     mainWindow = null;
   });
 }
@@ -286,13 +401,19 @@ if (!isPrimaryInstance) {
     if (!mainWindow || mainWindow.isDestroyed()) return;
 
     const isSilentToggle = Array.isArray(argv) && argv.includes('--toggle');
+    const wantsWidget = Array.isArray(argv) && argv.includes('--widget');
+
+    if (wantsWidget) {
+      mainWindow.webContents.send('switch-view', 'widget');
+      showWidgetMode();
+      return;
+    }
+
     // Toggle recording on second instance launch attempt
     mainWindow.webContents.send('hotkey-triggered');
 
     if (!isSilentToggle) {
-      if (mainWindow.isMinimized()) mainWindow.restore();
-      mainWindow.show();
-      mainWindow.focus();
+      showSettingsMode();
     }
   });
 
@@ -333,6 +454,69 @@ app.on('will-quit', () => {
 });
 
 // IPC communication handlers
+ipcMain.on('set-widget-mode', (_event, enabled) => {
+  if (enabled) {
+    showWidgetMode();
+  } else {
+    showSettingsMode();
+  }
+});
+
+ipcMain.on('widget-state-sync', (_event, state) => {
+  if (!state || typeof state !== 'object') return;
+  lastWidgetState = {
+    ...lastWidgetState,
+    ...state,
+    hotkey: state.hotkey || currentHotkey
+  };
+  if (widgetWindow && !widgetWindow.isDestroyed()) {
+    widgetWindow.webContents.send('widget-state-update', lastWidgetState);
+  }
+});
+
+ipcMain.on('widget-toggle-recording', () => {
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    mainWindow.webContents.send('hotkey-triggered');
+  }
+});
+
+ipcMain.on('widget-move-by', (_event, dx, dy) => {
+  if (!widgetWindow || widgetWindow.isDestroyed()) return;
+  const [x, y] = widgetWindow.getPosition();
+  const nextX = Math.round(x + Number(dx || 0));
+  const nextY = Math.round(y + Number(dy || 0));
+  widgetWindow.setPosition(nextX, nextY);
+});
+
+ipcMain.on('widget-context-menu', () => {
+  const menu = Menu.buildFromTemplate([
+    {
+      label: lastWidgetState.isRecording
+        ? `Stop & Transcribe (${currentHotkey})`
+        : `Start Recording (${currentHotkey})`,
+      click: () => {
+        if (mainWindow && !mainWindow.isDestroyed()) {
+          mainWindow.webContents.send('hotkey-triggered');
+        }
+      }
+    },
+    { type: 'separator' },
+    {
+      label: 'Open Settings',
+      click: () => {
+        showSettingsMode();
+      }
+    },
+    {
+      label: 'Quit Vox Scribe',
+      click: () => {
+        app.quit();
+      }
+    }
+  ]);
+  menu.popup({ window: widgetWindow || mainWindow || undefined });
+});
+
 ipcMain.on('resize-window', (_event, width, height) => {
   if (!mainWindow || mainWindow.isDestroyed()) return;
 

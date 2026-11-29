@@ -1,7 +1,7 @@
 import { useState, useEffect, useRef } from 'react';
 import { 
-  Mic, MicOff, Settings, Sun, Moon, X, Sparkles, Cpu, 
-  Keyboard, GripVertical, AlertCircle, ExternalLink, 
+  Mic, Sun, Moon, Sparkles, Cpu, 
+  Keyboard, Check, AlertCircle, ExternalLink, 
   Volume2
 } from 'lucide-react';
 
@@ -90,7 +90,115 @@ if (window.chrome?.webview && !window.electron) {
   };
 }
 
+function WidgetOrb() {
+  const [orbState, setOrbState] = useState({
+    isRecording: false,
+    status: 'idle',
+    statusText: 'Ready',
+    hotkey: 'Super+H'
+  });
+
+  useEffect(() => {
+    document.documentElement.classList.add('widget-orb-mode');
+    document.body.classList.add('widget-orb-mode');
+
+    if (window.electron?.onWidgetStateUpdate) {
+      window.electron.onWidgetStateUpdate((nextState) => {
+        if (nextState && typeof nextState === 'object') {
+          setOrbState((prev) => ({ ...prev, ...nextState }));
+        }
+      });
+    }
+
+    return () => {
+      document.documentElement.classList.remove('widget-orb-mode');
+      document.body.classList.remove('widget-orb-mode');
+    };
+  }, []);
+
+  const handleMouseDown = (e) => {
+    if (e.button !== 0) return;
+    e.preventDefault();
+
+    let lastX = e.screenX;
+    let lastY = e.screenY;
+    let moved = false;
+
+    const handleMouseMove = (moveEvent) => {
+      const dx = moveEvent.screenX - lastX;
+      const dy = moveEvent.screenY - lastY;
+      if (!moved && Math.hypot(dx, dy) > 4) {
+        moved = true;
+      }
+      if (moved) {
+        lastX = moveEvent.screenX;
+        lastY = moveEvent.screenY;
+        window.electron?.widgetMoveBy?.(dx, dy);
+      }
+    };
+
+    const handleMouseUp = () => {
+      window.removeEventListener('mousemove', handleMouseMove);
+      window.removeEventListener('mouseup', handleMouseUp);
+      if (!moved) {
+        window.electron?.widgetToggleRecording?.();
+      }
+    };
+
+    window.addEventListener('mousemove', handleMouseMove);
+    window.addEventListener('mouseup', handleMouseUp);
+  };
+
+  const handleContextMenu = (e) => {
+    e.preventDefault();
+    window.electron?.widgetShowMenu?.();
+  };
+
+  const isBusy = orbState.status === 'transcribing' || orbState.status === 'refining' || orbState.status === 'typing';
+  const isDone = orbState.status === 'done';
+  const isError = orbState.status === 'error';
+
+  const orbClasses = [
+    'orb-button',
+    orbState.isRecording ? 'recording' : '',
+    isBusy ? 'busy' : '',
+    isDone ? 'done' : '',
+    isError ? 'error' : ''
+  ].filter(Boolean).join(' ');
+
+  const tooltip = `${orbState.statusText} • Click or ${orbState.hotkey} to toggle • Drag to move • Right-click for Settings`;
+
+  return (
+    <div className="orb-stage">
+      <button
+        id="btn-widget-orb"
+        type="button"
+        className={orbClasses}
+        onMouseDown={handleMouseDown}
+        onContextMenu={handleContextMenu}
+        title={tooltip}
+        aria-label={orbState.isRecording ? 'Stop dictation and transcribe' : 'Start dictation'}
+      >
+        {isDone ? (
+          <Check size={20} strokeWidth={2.5} />
+        ) : orbState.isRecording ? (
+          <span className="orb-stop-square" />
+        ) : (
+          <Mic size={20} strokeWidth={2.25} />
+        )}
+      </button>
+    </div>
+  );
+}
+
 export default function App() {
+  if (typeof window !== 'undefined' && window.location.hash === '#widget-orb') {
+    return <WidgetOrb />;
+  }
+  return <MainApp />;
+}
+
+function MainApp() {
   // --- LocalStorage Settings Initializers ---
   const [apiKey, setApiKey] = useState(() => localStorage.getItem('vox_apiKey') || localStorage.getItem('echo_apiKey') || '');
   const [model, setModel] = useState(() => localStorage.getItem('vox_model') || localStorage.getItem('echo_model') || 'meta-llama/llama-3-8b-instruct:free');
@@ -159,13 +267,18 @@ export default function App() {
     document.documentElement.setAttribute('data-theme', theme);
   }, [theme]);
 
-  // --- Window Configuration Sync (Transparent background in widget mode) ---
+  // --- Window Configuration Sync (Dedicated minimal red orb in Electron widget mode) ---
   useEffect(() => {
+    if (isElectron && window.electron.setWidgetMode) {
+      window.electron.setWidgetMode(view === 'widget');
+      return;
+    }
+
     if (view === 'widget') {
       document.body.style.backgroundColor = 'transparent';
       document.body.style.backgroundImage = 'none';
       if (isElectron) {
-        window.electron.resizeWindow(320, 52);
+        window.electron.resizeWindow(68, 68);
         window.electron.setAlwaysOnTop(true);
       }
     } else {
@@ -177,6 +290,18 @@ export default function App() {
       }
     }
   }, [view]);
+
+  // --- Sync live recording/status state to the floating red orb window ---
+  useEffect(() => {
+    if (isElectron && window.electron.syncWidgetState) {
+      window.electron.syncWidgetState({
+        isRecording,
+        status,
+        statusText,
+        hotkey
+      });
+    }
+  }, [isElectron, isRecording, status, statusText, hotkey]);
 
   // --- Wake Word Listener Coordination (Electron & PWA) ---
   useEffect(() => {
@@ -996,101 +1121,28 @@ export default function App() {
         </main>
       ) : (
         // ==========================================
-        //      TINY FLOATING WIDGET VIEW (Win+H)
+        //      MINIMAL RED RECORDING ORB VIEW
         // ==========================================
-        <div className={`dictation-widget-container ${!isElectron ? 'pwa-floating' : ''} ${isRecording ? 'recording' : ''}`}>
-          {/* Drag handle for Electron */}
-          <div className="widget-drag-handle electron-draggable" title="Drag to reposition">
-            <GripVertical size={16} />
-          </div>
-
-          {/* Toggle mic recording */}
-          <button 
+        <div className={`orb-stage ${!isElectron ? 'pwa-orb-floating' : ''}`}>
+          <button
             id="btn-widget-mic"
-            onClick={toggleRecording} 
-            className={`mic-button ${isRecording ? 'recording' : ''} electron-no-drag`}
-            title={isRecording ? "Stop dictation" : "Start dictation"}
+            type="button"
+            onClick={toggleRecording}
+            onContextMenu={(e) => {
+              e.preventDefault();
+              setView('settings');
+            }}
+            className={`orb-button ${isRecording ? 'recording' : ''} ${status === 'transcribing' || status === 'refining' || status === 'typing' ? 'busy' : ''} ${status === 'done' ? 'done' : ''} ${status === 'error' ? 'error' : ''}`}
+            title={`${statusText} • Click to toggle • Right-click for Settings`}
           >
-            {isRecording ? <MicOff size={16} /> : <Mic size={16} />}
+            {status === 'done' ? (
+              <Check size={20} strokeWidth={2.5} />
+            ) : isRecording ? (
+              <span className="orb-stop-square" />
+            ) : (
+              <Mic size={20} strokeWidth={2.25} />
+            )}
           </button>
-
-          {/* Visualizer bars when recording, or simple status text */}
-          {isRecording && speechEngine === 'web-speech' ? (
-            <div className="widget-status-text electron-no-drag" style={{ fontSize: '0.75rem', fontStyle: 'italic' }}>
-              {statusText}
-            </div>
-          ) : isRecording && speechEngine === 'openrouter-whisper' ? (
-            <div className="visualizer-container electron-no-drag">
-              <div className="visualizer-bars">
-                <span className="vis-bar"></span>
-                <span className="vis-bar"></span>
-                <span className="vis-bar"></span>
-                <span className="vis-bar"></span>
-                <span className="vis-bar"></span>
-                <span className="vis-bar"></span>
-                <span className="vis-bar"></span>
-              </div>
-              <span className="widget-status-text" style={{ paddingLeft: '0.25rem' }}>Listening...</span>
-            </div>
-          ) : (
-            <div className="widget-status-text electron-no-drag" style={{ color: (isElectron && speechEngine === 'web-speech') ? 'var(--danger)' : '' }}>
-              {isElectron && speechEngine === 'web-speech' && status === 'idle' 
-                ? '⚠️ Select Whisper in Settings' 
-                : statusText}
-            </div>
-          )}
-
-          {/* Actions */}
-          <div className="widget-actions electron-no-drag">
-            {/* Quick LLM Cleanup toggle indicator */}
-            <button 
-              id="btn-widget-toggle-cleanup"
-              onClick={() => setIsLlmCleanupEnabled(!isLlmCleanupEnabled)}
-              className="btn-widget"
-              title={`AI Cleanup is ${isLlmCleanupEnabled ? 'Enabled' : 'Disabled'}`}
-              style={{ position: 'relative' }}
-            >
-              <Sparkles size={14} style={{ color: isLlmCleanupEnabled ? 'var(--accent-start)' : 'var(--text-muted)' }} />
-              {isLlmCleanupEnabled && (
-                <span style={{
-                  position: 'absolute',
-                  top: '4px',
-                  right: '4px',
-                  width: '4px',
-                  height: '4px',
-                  borderRadius: '50%',
-                  backgroundColor: 'var(--accent-start)'
-                }} />
-              )}
-            </button>
-
-            {/* Back to settings dashboard */}
-            <button 
-              id="btn-widget-settings"
-              onClick={() => setView('settings')}
-              className="btn-widget"
-              title="Open Settings Dashboard"
-            >
-              <Settings size={14} />
-            </button>
-
-            {/* Close / Minimize */}
-            <button 
-              id="btn-widget-close"
-              onClick={() => {
-                if (isElectron) {
-                  // Simply switch back to settings or minimize, here we switch back to settings
-                  setView('settings');
-                } else {
-                  setView('settings');
-                }
-              }}
-              className="btn-widget"
-              title="Close Widget"
-            >
-              <X size={14} />
-            </button>
-          </div>
         </div>
       )}
 
